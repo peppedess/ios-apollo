@@ -1,0 +1,29 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index a9a8254..be509e2 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2485,6 +2485,15 @@ wifi_scan(void)
+ 	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, 4 * 64);
+ 	if (wifi_wait(&g_htc.scan_done, 25000, "scan") == 0) {
+ 		printf("SWEET WIFI: SCAN COMPLETE, %u networks in %u frames\n", g_nnets, g_htc.aps);
++		/*
++		 * And how many receive buffers are left. The number of networks the scan hears has been
++		 * falling run by run — six, three, two, two, one — ever since the firmware started taking
++		 * buffers out of the refill ring, and starvation is the obvious shape of that: a hundred
++		 * and twenty-eight buffers taken in one go at setup, spent on whatever is in the air, and
++		 * nothing left by the time the scan runs. Four hundred and eighty of them now; if the tail
++		 * still reaches the head and the scan still hears nothing, it is not starvation.
++		 */
++		dp_census("post-scan");
+ 		for (uint32_t i = 0; i < g_nnets; i++) {
+ 			printf("SWEET WIFI:   %02x:%02x:%02x:%02x:%02x:%02x  ch %-3u  %4d dBm  \"%s\"\n", g_nets[i][0],
+ 			    g_nets[i][1], g_nets[i][2], g_nets[i][3], g_nets[i][4], g_nets[i][5], g_net_chan[i],
+@@ -3317,7 +3326,7 @@ dp_ring_init(struct dp_ring *r)
+ 
+ /* ath11k_hw_ipq8074_reo_setup, which the QCA6390 uses too */
+ #define LMAC_NRINGS     7u
+-#define LMAC_RX_BUFS    128u
++#define LMAC_RX_BUFS    480u
+ #define LMAC_RX_BUFSZ   2048u
+ 
+ /*
