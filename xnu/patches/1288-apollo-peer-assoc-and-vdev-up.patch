@@ -1,0 +1,127 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 7729c38..d3b1381 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -1431,7 +1431,7 @@ static struct {
+ 	volatile int scan_done;
+ 	uint32_t aps;
+ 	volatile int vdev_started, auth_resp, assoc_resp, mgmt_tx_done;
+-	uint32_t vdev_start_status, auth_status, assoc_status, assoc_aid, mgmt_tx_status;
++	uint32_t vdev_start_status, auth_status, assoc_status, assoc_aid, assoc_caps, mgmt_tx_status;
+ } g_htc;
+ 
+ static uint32_t
+@@ -1849,6 +1849,7 @@ htc_rx(uint32_t pipe, const uint8_t *p, uint32_t n)
+ 					g_htc.auth_resp = 1;
+ 				} else if (sub == 1u) {                 /* association response */
+ 					g_htc.assoc_status = b;
++					g_htc.assoc_caps = a;           /* the capability field, for the peer assoc */
+ 					g_htc.assoc_aid = ((uint32_t)f[28] | ((uint32_t)f[29] << 8)) & 0x3fffu;
+ 					printf("SWEET WIFI: ASSOC response, capability %04x status %u aid %u\n", a, b,
+ 					    g_htc.assoc_aid);
+@@ -2614,6 +2615,88 @@ wifi_vdev_start_sweep(uint32_t freq)
+ 	return -1;
+ }
+ 
++/*
++ * Tell the firmware who we just associated with, and then bring the vdev up.
++ *
++ * Both commands come straight after the association response, which is where ath11k sends them:
++ * ath11k_bss_assoc calls ath11k_wmi_send_peer_assoc_cmd and then ath11k_wmi_vdev_up with the
++ * association id and the BSSID. Until that happens the firmware knows a peer exists but nothing about
++ * its rates or its state, and the vdev is started but not up, so no data frame can travel either way —
++ * which is as far as the four-way handshake needs us to get before it can begin.
++ *
++ * The fixed parameter is 248 bytes, which is what the firmware's own table says for 0x6005. ath11k's
++ * struct accounts for the first 164 of them and the fw-api header for twelve more (sta_type and
++ * bss_max_idle_option); the rest is newer capability that did not exist when either was written, and
++ * zeros are the right answer for all of it. Field order is confirmed by both sources independently.
++ *
++ * We associated as plain 11g — the request carried supported rates, extended rates and the RSN element
++ * and no HT capability at all — so the peer is described the same way: phymode 11G, one spatial
++ * stream, twelve legacy rates, no HT rates, and an empty VHT rate set. The one flag that matters is
++ * NEED_PTK_4_WAY, which is what ath11k_peer_assoc_h_crypto sets when the network has an RSN element:
++ * it tells the firmware to expect a handshake before this peer is allowed to carry data.
++ */
++static void
++wifi_peer_assoc(const uint8_t *bssid, uint32_t aid, uint32_t caps, const uint8_t *rates, uint32_t nrates)
++{
++	static uint32_t m[1 + 62 + 8 + 8 + 6 + 4];
++	uint32_t *w = m;
++	memset(m, 0, sizeof(m));
++	w[0] = 0x6005;                                                  /* WMI_PEER_ASSOC_CMDID */
++	w[1] = (0x065u << 16) | 244u;                                   /* 248 bytes with the header */
++	uint32_t *p = w + 2;                                            /* the payload, 61 words */
++	memcpy(&p[0], bssid, 4);
++	memcpy(&p[1], bssid + 4, 2);
++	p[2] = 0;                                                       /* vdev_id */
++	p[3] = 1;                                                       /* peer_new_assoc */
++	p[4] = aid;                                                     /* peer_associd */
++	p[5] = 0x00000004u;                                             /* WMI_PEER_NEED_PTK_4_WAY */
++	p[6] = caps;                                                    /* peer_caps, as the AP answered */
++	p[7] = 10;                                                      /* peer_listen_intval, as we asked */
++	p[12] = 1;                                                      /* peer_nss */
++	p[14] = 1;                                                      /* peer_phymode: MODE_11G */
++	p[17] = nrates;                                                 /* num_peer_legacy_rates */
++	p[18] = 0;                                                      /* num_peer_ht_rates */
++	uint32_t *t = w + 2 + 61;
++	uint32_t pad = (nrates + 3u) & ~3u;
++	t[0] = (0x011u << 16) | nrates;                                 /* peer_legacy_rates */
++	for (uint32_t i = 0; i < nrates; i++) {
++		((uint8_t *)(t + 1))[i] = (uint8_t)(rates[i] & 0x7fu);  /* without the basic-rate bit */
++	}
++	t += 1 + pad / 4u;
++	t[0] = (0x011u << 16);                                          /* peer_ht_rates, none */
++	t += 1;
++	t[0] = (0x066u << 16) | 20u;                                    /* wmi_vht_rate_set, zeroed */
++	t += 6;
++	t[0] = (0x012u << 16);                                          /* and the four arrays the table */
++	t[1] = (0x012u << 16);                                          /* lists after it, all empty */
++	t[2] = (0x012u << 16);
++	t[3] = (0x012u << 16);
++	t += 4;
++	printf("SWEET WMI: peer assoc for %02x:%02x:%02x:%02x:%02x:%02x, aid %u, caps %04x, %u rates\n",
++	    bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5], aid, caps, nrates);
++	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, (uint32_t)((t - w) * 4));
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 300, "after the peer assoc");
++}
++
++static void
++wifi_vdev_up(const uint8_t *bssid, uint32_t aid)
++{
++	static uint32_t m[11];
++	uint32_t *w = m;
++	memset(m, 0, sizeof(m));
++	w[0] = 0x5005;                                                  /* WMI_VDEV_UP_CMDID */
++	w[1] = (0x05cu << 16) | 36u;                                    /* 40 bytes with the header */
++	w[2] = 0;                                                       /* vdev_id */
++	w[3] = aid;                                                     /* vdev_assoc_id */
++	memcpy(&w[4], bssid, 4);
++	memcpy(&w[5], bssid + 4, 2);
++	printf("SWEET WMI: vdev 0 up, association id %u\n", aid);
++	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, sizeof(m));
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 300, "after the vdev up");
++}
++
+ static void
+ wifi_peer_create(const uint8_t *bssid)
+ {
+@@ -2984,6 +3067,16 @@ wifi_join(void)
+ 		return;
+ 	}
+ 	printf("SWEET WIFI: ASSOCIATED, association id %u\n", g_htc.assoc_aid);
++
++	static const uint8_t all_rates[12] = {
++		0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c
++	};
++	wifi_peer_assoc(g_nets[best], g_htc.assoc_aid, g_htc.assoc_caps, all_rates, 12);
++	wifi_vdev_up(g_nets[best], g_htc.assoc_aid);
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 5000, "with the vdev up");
++	printf("SWEET WIFI: five seconds after the vdev came up, the firmware is %s\n",
++	    g_sysfail ? "DEAD" : "alive");
+ }
+ 
+ /*

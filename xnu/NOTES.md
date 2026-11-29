@@ -242,3 +242,37 @@ continuo, quindi la radio trasmette e riceve davvero.
 Di conseguenza la richiesta di associazione smette di essere una cosa da
 chiedere: `sweetassoc` parte da 1. `sweetassoc=0` ferma ancora dopo
 l'autenticazione; per la forma positiva la riga dei boot-args non ha spazio.
+
+## 1288 — associati, e i due comandi che mancavano
+
+k133:
+
+	[79.893] association request, 82 bytes, RSN 22 bytes
+	[79.904] ASSOC response, capability 1011 status 0 aid 11
+	[79.904] ASSOCIATED, association id 11
+
+Undici millisecondi. Poi, a 83.938, l'access point ci manda via con reason 2
+("previous authentication no longer valid"): è quello che fa con una stazione
+che si associa e poi non comincia l'handshake.
+
+Quindi i prossimi due comandi, dove li mette ath11k (`ath11k_bss_assoc`,
+subito dopo la risposta di associazione): **peer assoc** e **vdev up** con
+l'association id e il BSSID. Finché non arrivano, il firmware sa che esiste un
+peer ma non conosce né le sue velocità né il suo stato, e il vdev è *started*
+ma non *up*: nessun frame dati passa in nessuna direzione, che è esattamente
+quanto serve prima di poter cominciare il four-way.
+
+Il parametro fisso è di 248 byte, come dice la tabella del firmware per
+`0x6005`. La struct di ath11k ne copre i primi 164 e l'header fw-api altri
+dodici (`sta_type`, `bss_max_idle_option`); il resto è capacità più recente di
+entrambi, e zero è la risposta giusta. Le due fonti concordano sull'ordine dei
+campi in modo indipendente.
+
+Ci siamo associati come 11g puro — la richiesta portava supported rates,
+extended rates e l'elemento RSN, nessuna HT capability — e il peer lo
+descriviamo allo stesso modo: phymode 11G, un flusso spaziale, dodici
+velocità legacy senza il bit di basic rate, nessuna velocità HT, un VHT rate
+set azzerato e i quattro array vuoti che la tabella elenca dopo. L'unico flag
+che conta è `NEED_PTK_4_WAY`, quello che `ath11k_peer_assoc_h_crypto` mette
+quando la rete ha un elemento RSN: dice al firmware di aspettarsi un handshake
+prima che quel peer possa portare dati.
