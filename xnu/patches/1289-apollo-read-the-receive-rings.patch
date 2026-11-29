@@ -1,0 +1,117 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index d3b1381..745e140 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3167,6 +3167,72 @@ dp_ring_init(struct dp_ring *r)
+ }
+ 
+ /* ath11k_hw_ipq8074_reo_setup, which the QCA6390 uses too */
++#define LMAC_NRINGS     3u
++#define LMAC_RX_BUFS    128u
++#define LMAC_RX_BUFSZ   2048u
++
++/*
++ * Read the receive rings.
++ *
++ * Everything up to the vdev coming up now works — k134 got the peer assoc accepted (event 0x6006),
++ * the vdev up, and a firmware still alive five seconds later — and the access point still throws us
++ * out after four seconds with reason 2, because the four-way handshake never starts. It never starts
++ * because its first message is a data frame, and data frames land in the REO destination rings, which
++ * we have been building since k111 and have never once looked at.
++ *
++ * A destination ring's head is written by the hardware into the shadow word at g_rdp_pa + id * 4 and
++ * the tail is ours to advance at r2 + 4. Each entry is sixteen words; the first two are the buffer
++ * address info, whose low word is the physical address and whose high word carries the eight top bits
++ * of it, the manager in bits 8..10 and the software cookie above that. The cookie is the refill index
++ * we wrote in dp_lmac_rings, so the frame is at g_rxbuf_va + cookie * LMAC_RX_BUFSZ, and we can read
++ * it directly rather than translating an address.
++ *
++ * For now this only says what arrived: the entry, and a window of the buffer. Enough to find out
++ * whether the access point is talking to us at all, and to recognise an EAPOL key frame when it does.
++ */
++static struct dp_ring g_reo_dst[4];
++static uint32_t g_reo_dst_n, g_reo_tp[4], g_rx_shown;
++static vm_offset_t g_rxbuf_va;
++static uint64_t g_rxbuf_pa;
++
++static void
++dp_rx_poll(void)
++{
++	for (uint32_t i = 0; i < g_reo_dst_n; i++) {
++		struct dp_ring *r = &g_reo_dst[i];
++		uint32_t words = r->esz * r->entries;
++		uint32_t hp = *(volatile uint32_t *)(g_rdp_va + r->id * 4u);
++		if (hp >= words * 4u) {
++			continue;
++		}
++		while (g_reo_tp[i] != hp) {
++			volatile uint32_t *e = (volatile uint32_t *)(r->va + g_reo_tp[i]);
++			if (g_rx_shown < 16u) {
++				g_rx_shown++;
++				printf("SWEET RX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++				    r->name, g_reo_tp[i], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++				uint32_t cookie = (e[1] >> 11) & 0x1fffffu;
++				if (g_rxbuf_va && cookie < LMAC_RX_BUFS) {
++					const volatile uint8_t *b =
++					    (const volatile uint8_t *)(g_rxbuf_va + cookie * LMAC_RX_BUFSZ);
++					for (uint32_t o = 0; o < 128u; o += 16u) {
++						printf("SWEET RX:   buf %u +%03u: %02x %02x %02x %02x %02x %02x %02x %02x "
++						    "%02x %02x %02x %02x %02x %02x %02x %02x\n", cookie, o,
++						    b[o + 0], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5],
++						    b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11],
++						    b[o + 12], b[o + 13], b[o + 14], b[o + 15]);
++					}
++				}
++			}
++			g_reo_tp[i] += r->esz * 4u;
++			if (g_reo_tp[i] >= words * 4u) {
++				g_reo_tp[i] = 0;
++			}
++		}
++		win_wr(r->r2 + 4, g_reo_tp[i]);
++	}
++}
++
+ static void
+ dp_reo_setup(void)
+ {
+@@ -3317,6 +3383,11 @@ wifi_dp(void)
+ 			dp_reo_setup();
+ 			dp_dscp_map();
+ 		}
++		if (r[i].id <= 3 && g_reo_dst_n < 4) {
++			g_reo_dst[g_reo_dst_n] = r[i];           /* so something can read them later */
++			g_reo_tp[g_reo_dst_n] = 0;
++			g_reo_dst_n++;
++		}
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	printf("SWEET DP: %u rings up, %u KiB used; REO gen %#x, TCL ctrl %#x, idle misc %#x base %#x\n",
+@@ -3340,9 +3411,6 @@ wifi_dp(void)
+  * reports errors on, and the monitor status refill ring. Their pointers live in host memory too, two
+  * 32-bit words each, whose addresses travel in the same message.
+  */
+-#define LMAC_NRINGS     3u
+-#define LMAC_RX_BUFS    128u
+-#define LMAC_RX_BUFSZ   2048u
+ 
+ static struct lmac_ring {
+ 	const char *name;
+@@ -3423,7 +3491,8 @@ dp_lmac_rings(void)
+ 	if (dp_alloc(LMAC_RX_BUFS * LMAC_RX_BUFSZ, 0x1000, &bva, &bpa) != 0) {
+ 		return;
+ 	}
+-	(void)bva;
++	g_rxbuf_va = bva;                                               /* the frames land in here */
++	g_rxbuf_pa = bpa;
+ 	struct lmac_ring *rf = &g_lmac[0];
+ 	uint32_t filled = 0;
+ 	for (uint32_t i = 0; i < LMAC_RX_BUFS && i + 1 < rf->entries; i++) {
+@@ -4595,6 +4664,7 @@ wifi_wait(volatile int *flag, int timeout_ms, const char *what)
+ 		(void)er0_poll();
+ 		(void)er1_poll();
+ 		ce_poll();
++		dp_rx_poll();
+ 		if (*flag) {
+ 			return 0;
+ 		}

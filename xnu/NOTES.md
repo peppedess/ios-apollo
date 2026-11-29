@@ -276,3 +276,27 @@ set azzerato e i quattro array vuoti che la tabella elenca dopo. L'unico flag
 che conta è `NEED_PTK_4_WAY`, quello che `ath11k_peer_assoc_h_crypto` mette
 quando la rete ha un elemento RSN: dice al firmware di aspettarsi un handshake
 prima che quel peer possa portare dati.
+
+## 1289 — leggere gli anelli di ricezione
+
+k134 ha chiuso l'associazione per bene: **peer assoc accettata** (evento
+0x6006 undici millisecondi dopo), **vdev up** con association id 11, e il
+firmware ancora vivo cinque secondi più tardi, con i beacon che continuavano
+ad arrivare. Dalla scansione al vdev up funziona tutto.
+
+E l'access point continua a buttarci fuori dopo quattro secondi con reason 2,
+perché il four-way non comincia mai. Non comincia perché il suo primo
+messaggio è un **frame dati**, e i frame dati finiscono negli anelli di
+destinazione del REO — che costruiamo da k111 e non abbiamo mai letto.
+
+Quindi li leggiamo. La testa di un anello di destinazione la scrive l'hardware
+nella parola ombra a `g_rdp_pa + id * 4`, la coda la avanziamo noi a `r2 + 4`.
+Ogni voce è di sedici parole; le prime due sono il *buffer address info*: la
+bassa è l'indirizzo fisico, l'alta porta i suoi otto bit alti, il manager nei
+bit 8..10 e il **cookie** sopra. Quel cookie è l'indice di refill che abbiamo
+scritto in `dp_lmac_rings`, quindi il frame sta a
+`g_rxbuf_va + cookie * 2048` e si legge direttamente senza tradurre indirizzi.
+
+Per ora riporta soltanto: la voce e una finestra del buffer, sedici volte.
+Basta per sapere se l'access point ci sta parlando, e per riconoscere un
+frame EAPOL quando lo fa.
