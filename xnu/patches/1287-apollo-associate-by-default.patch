@@ -1,0 +1,21 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index cb54f88..7729c38 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2894,7 +2894,15 @@ wifi_join(void)
+ 	}
+ 	printf("SWEET WIFI: AUTHENTICATED\n");
+ 
+-	uint32_t assoc = 0;
++	/*
++	 * And on to the association, which from k132 is the default rather than something to ask for.
++	 *
++	 * The authentication worked on the first run that sent the frame the way ath11k sends it: the
++	 * completion event came back, and forty-five milliseconds later the access point answered
++	 * algorithm 0, sequence 2, status 0, at -45 dBm. There is no reason left to hold the next frame
++	 * behind a boot argument, and the line has no room for one anyway. sweetassoc=0 stops here.
++	 */
++	uint32_t assoc = 1;
+ 	(void)PE_parse_boot_argn("sweetassoc", &assoc, sizeof(assoc));
+ 	if (!assoc) {
+ 		return;

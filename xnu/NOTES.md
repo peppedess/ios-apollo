@@ -224,3 +224,21 @@ tabella dei comandi del firmware li elenca entrambi. Sono quello che il
 comando **può** portare, non quello che deve. E noi mandavamo un
 `tx_send_params` azzerato accanto a `tx_params_valid = 0`, che è una
 contraddizione.
+
+## 1287 — autenticati
+
+k132. Il frame mandato come lo manda ath11k — `chanfreq = 0`, niente dopo i
+byte del frame — e il firmware **non va più in fault**:
+
+	[79.902] sending 30 bytes of management frame on 2412 MHz (desc 1)
+	[79.913] ep 1 event 0x7006 tag 0x1a7 len 40        <- completamento TX
+	[79.958] AUTH response, algorithm 0 sequence 2 status 0
+	[79.958] AUTHENTICATED
+
+Quarantacinque millisecondi fra il nostro frame e la risposta dell'access
+point, a -45 dBm. Nei tre secondi precedenti il firmware consegnava beacon di
+continuo, quindi la radio trasmette e riceve davvero.
+
+Di conseguenza la richiesta di associazione smette di essere una cosa da
+chiedere: `sweetassoc` parte da 1. `sweetassoc=0` ferma ancora dopo
+l'autenticazione; per la forma positiva la riga dei boot-args non ha spazio.
