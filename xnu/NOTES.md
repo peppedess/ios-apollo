@@ -300,3 +300,37 @@ scritto in `dp_lmac_rings`, quindi il frame sta a
 Per ora riporta soltanto: la voce e una finestra del buffer, sedici volte.
 Basta per sapere se l'access point ci sta parlando, e per riconoscere un
 frame EAPOL quando lo fa.
+
+## k137 — il percorso di ricezione non parte proprio
+
+Il censimento con gli anelli LMAC dentro dà una risposta sola e molto netta:
+
+	up+0s rx_refill  htt 0  hp 256 tp 0
+	up+5s rx_refill  htt 0  hp 256 tp 0
+
+L'anello di refill ha la testa a 256 (centoventotto buffer da due parole) e la
+coda **ferma a zero**, cinque secondi dopo che il vdev è up e mentre l'access
+point ci sta parlando. Il firmware non prende **nemmeno un buffer**. E tutti e
+quindici gli anelli UMAC restano a zero, compresi quello di eccezione e quello
+di rilascio: non è che i frame finiscono altrove, è che il percorso di
+ricezione non si avvia.
+
+Cosa è già stato verificato e **non** è la causa:
+
+- la testa dell'anello di refill viene scritta (`filled * esz`, in parole);
+- i tre `HTT_H2T_MSG_TYPE_SRING_SETUP` partono e sono nella forma giusta:
+  `msg_type[7:0]`, `pdev_id[15:8] = mac_id + 1 = 1`, `ring_id[23:16]`,
+  `ring_type[31:24]`, con rx_refill id 0 tipo 1, mon_status id 1 tipo 1,
+  rxdma_err id 7 tipo 0, e `LOOP_CNT_DIS` sui due software→hardware;
+- `info1` porta `ring_size = entries * esz` e `ring_entry_size = esz`;
+- per il percorso dati normale ath11k **non** manda
+  `RX_RING_SELECTION_CFG`: quello è solo per la modalità monitor.
+
+Le due piste aperte, in ordine:
+
+1. **Il pdev.** In DBS la phy a 2,4 GHz è `phy 1 -> pdev 2`, mentre gli anelli
+   li abbiamo consegnati con `pdev_id = 1`, che in quel modo è la phy a 5 GHz.
+   Gli anelli potrebbero essere appesi alla radio sbagliata.
+2. **MSI e soglie.** Mandiamo `ring_msi_addr`, `msi_data`, `intr_info` e
+   `info2` tutti a zero; ath11k li riempie, e la soglia bassa di `info2` è
+   come un anello software→hardware chiede altri buffer.
