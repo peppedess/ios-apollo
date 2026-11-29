@@ -137,3 +137,39 @@ quello, leggere davvero l'evento `WMI_SERVICE_READY_EXT` (0x4009, 1036 byte,
 di cui stampiamo solo i primi 64): lì dentro ci sono `num_hw_modes`, gli
 `hw_mode_id` disponibili e la mappa phy→banda, che dicono in modo definitivo
 quale modo chiedere.
+
+## 1284 — k128 chiude il caso: il modo hardware è a sola 5 GHz
+
+k128 ha stampato `WMI_SERVICE_READY_EXT` per intero e la tabella non lascia
+dubbi. Due modi hardware (tag 0x212, `num_hw_modes = 2`; voci con tag 0x211):
+
+	hw_mode 0  phy_id_map 1  config 0 (single)   phy 0 -> pdev 1, bande 0x2
+	hw_mode 1  phy_id_map 3  config 1 (DBS)      phy 0 -> pdev 1, bande 0x2
+	                                             phy 1 -> pdev 2, bande 0x1
+
+e le capacità per phy (tag 0x210) dicono il resto: phy 0 ha `1000003c`, cioè
+11a/n/ac/ax **senza 11b e senza 11g**, `supported_bands = 2` (solo 5 GHz);
+phy 1 ha `1000003b`, cioè 11b/g/n/ac/ax, `supported_bands = 1` (solo 2,4 GHz).
+
+**Il modo 0 è cinque gigahertz e basta**, ed è quello in cui il firmware cade
+quando nessuno chiede niente. Tutto lo stato 5 era questo: ogni avvio su 2412
+chiedeva a una radio senza phy a 2,4 GHz di accenderne una.
+
+L'altra metà della prova è altrettanto netta. Lo sweep per frequenza (1281) ha
+provato 5180, dove il modo 0 **ha** la phy: niente rifiuto. Il firmware
+accetta, va a fare lavoro vero, e **va in assert** — `Asserted in 0x154a8dc
+s:891`, con SYS_ERR e dump completo. Un problema diverso, e migliore.
+
+La cura è il modo 1, e ath11k lo chiede esattamente dove lo chiediamo noi, in
+`ath11k_core_qmi_firmware_ready`, subito dopo l'evento ready e prima della
+richiesta di versione HTT:
+
+	if (single_pdev_only && num_rxdma_per_pdev > 1)
+		ath11k_wmi_set_hw_mode(ab, WMI_HOST_HW_MODE_DBS);
+
+Un solo TLV da sedici byte, `pdev_id = 0` (tutto il SoC), che è esattamente
+quello che la tabella del firmware dice per `0x401e`: `0x203/16` e nient'altro.
+
+Il vecchio knob dentro la INIT si chiama ora `sweetinithw`, così i due non si
+pestano; `sweethw=<n>` è il modo chiesto dopo la ready, e 6 vuol dire non
+chiederlo.

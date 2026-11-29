@@ -1,0 +1,78 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 66deec2..8453b98 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2245,6 +2245,45 @@ wifi_scan_chan_list(void)
+ 	(void)wifi_wait(&settled, 200, "after the channel list");
+ }
+ 
++/*
++ * Put the radio into DBS mode.
++ *
++ * k128 read the whole of WMI_SERVICE_READY_EXT and the table is unambiguous. Two hardware modes:
++ *
++ *	hw_mode 0  phy_id_map 1  config 0 (single)   phy 0 -> pdev 1, bands 0x2, 11a/n/ac/ax
++ *	hw_mode 1  phy_id_map 3  config 1 (DBS)      phy 0 -> pdev 1, bands 0x2, 11a/n/ac/ax
++ *	                                             phy 1 -> pdev 2, bands 0x1, 11b/g/n/ac/ax
++ *
++ * Mode 0 is five gigahertz and nothing else. That is the mode the firmware falls into when nobody
++ * asks, and it is the whole of status 5: every start we have made on 2412 was asking a radio with no
++ * 2.4 GHz phy to light one up. The same run proved the other half — a start on 5180, where mode 0 does
++ * have a phy, is not refused at all. The firmware takes it, goes off to do real work, and asserts at
++ * 0x154a8dc line 891. A different problem, and a better one.
++ *
++ * Only mode 1 has the 2.4 GHz phy, and ath11k reaches it exactly here, in ath11k_core_qmi_firmware_ready
++ * right after the ready event and before the HTT version request:
++ *
++ *	if (single_pdev_only && num_rxdma_per_pdev > 1)
++ *		ath11k_wmi_set_hw_mode(ab, WMI_HOST_HW_MODE_DBS);
++ *
++ * One TLV, sixteen bytes, pdev_id 0 for the whole SoC, which is what the firmware's own command table
++ * says 0x401e takes: 0x203/16 and nothing else.
++ */
++static void
++wifi_set_hw_mode(uint32_t mode)
++{
++	static uint32_t m[5];
++	m[0] = 0x401e;                                                  /* WMI_PDEV_SET_HW_MODE_CMDID */
++	m[1] = (0x203u << 16) | 12u;                                    /* wmi_pdev_set_hw_mode_cmd */
++	m[2] = 0;                                                       /* pdev_id: WMI_PDEV_ID_SOC */
++	m[3] = mode;                                                    /* 0 single, 1 DBS */
++	m[4] = 0;                                                       /* num_band_to_mac */
++	printf("SWEET WMI: hardware mode %u (%s)\n", mode, mode == 1u ? "DBS, both bands" : "single");
++	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, sizeof(m));
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 500, "after the hardware mode");
++}
++
+ static void
+ wifi_scan(void)
+ {
+@@ -3718,11 +3757,12 @@ wmi_init(void)
+ 		 * ath11k does not send this TLV at all on a single_pdev_only chip, which QCA6390 is:
+ 		 * ath11k_wmi_cmd_init sets hw_mode_id to WMI_HOST_HW_MODE_MAX and init_cmd_send then omits
+ 		 * both the hw mode and the band-to-mac array that follows it. So do the same by default.
+-		 * sweethw=<n> puts the TLV back with that index, for when the question is which mode rather
+-		 * than whether to ask for one.
++		 * sweetinithw=<n> puts the TLV back with that index. The mode is asked for later instead,
++		 * with its own command after the ready event, which is where ath11k asks for it;
++		 * sweethw=<n> is that one.
+ 		 */
+ 		uint32_t hwmode = 6;                                    /* 6 = WMI_HOST_HW_MODE_MAX: omit */
+-		(void)PE_parse_boot_argn("sweethw", &hwmode, sizeof(hwmode));
++		(void)PE_parse_boot_argn("sweetinithw", &hwmode, sizeof(hwmode));
+ 		if (hwmode < 6) {
+ 			cfg[78] = (0x203u << 16) | 12u;                 /* wmi_pdev_set_hw_mode_cmd */
+ 			cfg[79] = 0;                                    /* pdev_id */
+@@ -4385,6 +4425,11 @@ wmi_init(void)
+ 	}
+ 	printf("SWEET WMI: FIRMWARE UP (WMI ready)\n");
+ 	if (g_step >= 15) {
++		uint32_t hwmode = 1;                                    /* DBS, the only mode with a 2.4 GHz phy */
++		(void)PE_parse_boot_argn("sweethw", &hwmode, sizeof(hwmode));
++		if (hwmode < 6) {
++			wifi_set_hw_mode(hwmode);
++		}
+ 		wifi_htt_version();
+ 		wifi_htt_rings();
+ 		wifi_scan();
