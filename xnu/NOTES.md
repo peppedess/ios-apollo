@@ -198,3 +198,29 @@ frame". E gli id dei descrittori di management che ripartono da zero come
 l'idr di ath11k invece che da 0x1000: un token che il firmware si limita a
 rimandare indietro non costa niente in un senso o nell'altro, ma un token con
 cui indicizza una tabella costa tutto, e noi gli passavamo 4097.
+
+## 1286 — il frame di management, come lo manda ath11k
+
+k131 ha inchiodato il fault a quel comando e basta. Tre secondi con il vdev
+avviato e niente mandato: il firmware **resta vivo** e consegna beacon per
+tutto il tempo (WebCube4-F7A0, Galaxy A56, uno ogni pochi millisecondi), quindi
+la radio è davvero sul canale 1 e ascolta. Poi parte il frame di
+autenticazione e centosessantatré millisecondi dopo va in fault. Il
+descrittore 1 invece di 4097 non ha cambiato niente.
+
+Due differenze da ath11k, entrambe da togliere.
+
+**`chanfreq` non vuol dire "trasmetti qui".** `ath11k_wmi_mgmt_get_freq`
+restituisce zero a meno che la radio non sia in un remain-on-channel e il
+frame non sia marcato fuori canale; per un'autenticazione normale sul canale
+del vdev è sempre zero, e un valore diverso da zero chiede al firmware di
+**uscire** dal canale per trasmettere. Noi gli chiedevamo di lasciare 2412 MHz
+per andare a 2412 MHz.
+
+**Dopo i byte del frame non va niente.** `ath11k_wmi_mgmt_send` dimensiona il
+comando come `sizeof(*cmd) + sizeof(*frame_tlv) + roundup(buf_len, 4)` e si
+ferma lì: niente `wmi_tx_send_params`, niente array finale, anche se la
+tabella dei comandi del firmware li elenca entrambi. Sono quello che il
+comando **può** portare, non quello che deve. E noi mandavamo un
+`tx_send_params` azzerato accanto a `tx_params_valid = 0`, che è una
+contraddizione.

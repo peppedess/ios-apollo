@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 57f6806..cb54f88 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2761,7 +2761,21 @@ wifi_mgmt_tx(const uint8_t *frame, uint32_t len, uint32_t freq)
+ 	w[1] = (0x1a6u << 16) | 40u;                                    /* WMI_TAG_MGMT_TX_SEND_CMD */
+ 	w[2] = 0;                                                       /* vdev_id */
+ 	w[3] = ++g_mgmt_desc;                                           /* desc_id, echoed in the completion */
+-	w[4] = freq;                                                    /* chanfreq */
++	/*
++	 * chanfreq zero, not the channel we are on.
++	 *
++	 * This field does not mean "transmit here". ath11k_wmi_mgmt_get_freq returns zero unless the
++	 * radio is in the middle of a remain-on-channel and the frame is explicitly marked off-channel;
++	 * for an ordinary authentication on the vdev's own channel it is always zero, and a non-zero value
++	 * asks the firmware to go off-channel to send. We were asking it to leave 2412 MHz and go to
++	 * 2412 MHz, which is the kind of request that has no sensible answer.
++	 *
++	 * k131 narrowed it to this command: three seconds with the vdev started and nothing sent, the
++	 * firmware alive and streaming beacons the whole time, and then a fault a hundred and sixty-three
++	 * milliseconds after the management send. Descriptor one rather than 4097 made no difference.
++	 */
++	(void)freq;
++	w[4] = 0;                                                       /* chanfreq: on-channel */
+ 	w[5] = (uint32_t)g_mgmt_pa;                                     /* paddr_lo */
+ 	w[6] = (uint32_t)(g_mgmt_pa >> 32);                             /* paddr_hi */
+ 	w[7] = len;                                                     /* frame_len */
+@@ -2771,10 +2785,14 @@ wifi_mgmt_tx(const uint8_t *frame, uint32_t len, uint32_t freq)
+ 	w[11] = 0;                                                      /* peer_rssi */
+ 	w[12] = (0x11u << 16) | inline_len;                             /* ARRAY_BYTE: the head of the frame */
+ 	memcpy(&w[13], frame, inline_len);
+-	uint32_t *t = w + 13 + pad / 4u;
+-	t[0] = (0x284u << 16) | 8u;                                     /* wmi_tx_send_params, all zero */
+-	t[3] = (0x12u << 16);
+-	uint32_t total = (uint32_t)((t + 4) - w) * 4u;
++	/*
++	 * And nothing after the frame bytes. ath11k_wmi_mgmt_send sizes the whole command as
++	 * sizeof(*cmd) + sizeof(*frame_tlv) + roundup(buf_len, 4) and stops there: no wmi_tx_send_params,
++	 * no trailing array, even though the firmware's own command table lists both. They are what the
++	 * command may carry, not what it must. We were sending a zeroed tx_send_params alongside
++	 * tx_params_valid = 0, which is a contradiction the firmware has no reason to expect.
++	 */
++	uint32_t total = (uint32_t)(13u + pad / 4u) * 4u;
+ 	printf("SWEET WIFI: sending %u bytes of management frame on %u MHz (desc %u)\n", len, freq, w[3]);
+ 	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, total);
+ }
