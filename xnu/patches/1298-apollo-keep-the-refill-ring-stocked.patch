@@ -1,0 +1,200 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index be509e2..d42d3db 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3253,7 +3253,7 @@ wifi_join(void)
+ #define HAL_REO_BASE            0xa38000u
+ #define HAL_TCL_BASE            0xa44000u
+ #define HAL_WBM_BASE            0xa34000u
+-#define DP_RING_BLOCK           0x300000u
++#define DP_RING_BLOCK           0x800000u   /* room for a real pool of receive buffers */
+ /*
+  * 1024 link descriptors, not 32768. ath11k asks for 32768 — four megabytes in one piece on top of two
+  * passes of firmware segments, two MHI blocks and two copies of m3 — and k64 died trying. A thousand is
+@@ -3326,7 +3326,8 @@ dp_ring_init(struct dp_ring *r)
+ 
+ /* ath11k_hw_ipq8074_reo_setup, which the QCA6390 uses too */
+ #define LMAC_NRINGS     7u
+-#define LMAC_RX_BUFS    480u
++#define LMAC_RX_BUFS    480u            /* posted at once; the ring holds 512 entries */
++#define LMAC_RX_POOL    2048u           /* and this many exist to post over time */
+ #define LMAC_RX_BUFSZ   2048u
+ 
+ /*
+@@ -3349,15 +3350,110 @@ dp_ring_init(struct dp_ring *r)
+  * whether the access point is talking to us at all, and to recognise an EAPOL key frame when it does.
+  */
+ static struct dp_ring g_reo_dst[4];
+-static uint32_t g_reo_dst_n, g_reo_tp[4], g_rx_shown;
++static uint32_t g_reo_dst_n, g_reo_tp[4], g_rx_shown, g_rx_next, g_rx_posted;
+ static struct dp_ring g_allrings[16];
+ static uint32_t g_allrings_n;
+ static vm_offset_t g_rxbuf_va;
+ static uint64_t g_rxbuf_pa;
+ 
++static struct lmac_ring {
++	const char *name;
++	uint32_t htt_id, htt_type, pdev, entries, esz;  /* esz in 32-bit words */
++	uint64_t pa, hp_pa, tp_pa;
++	vm_offset_t va, ptr_va;
++} g_lmac[LMAC_NRINGS] = {
++	/*
++	 * How QCA6390 wants its receive rings, which is not how we have been giving them.
++	 *
++	 * ath11k_dp_tx_get_ring_id_type says it in a comment: "for QCA6390, host fills rx buffer to fw and
++	 * fw fills to rxbuf ring for each rxdma". The chip has rx_mac_buf_ring set, and that changes the
++	 * whole shape. The ring the host fills is not handed over as a hardware ring at all — it goes as
++	 * HTT_HOST1_TO_FW_RXBUF_RING, software to software, with the pdev field left at the bare mac id.
++	 * The firmware takes empty buffers out of it and posts them into one hardware ring per rxdma, and
++	 * those are the rings that carry HTT_RXDMA_HOST_BUF_RING, one for each of the two macs.
++	 *
++	 * We were handing our one filled ring over as HTT_RXDMA_HOST_BUF_RING on pdev 1 and never creating
++	 * the per-rxdma rings at all. So the firmware had nowhere to take buffers from, which is why k137
++	 * and k138 found the refill ring's tail at zero with the head at 256: not one buffer consumed, and
++	 * every ring downstream of it empty, exception and release rings included.
++	 *
++	 * Two macs means two of everything downstream: num_rxdma_per_pdev is 2 on this chip, so the error
++	 * ring and the monitor status ring each exist twice, on pdev 1 and pdev 2 — and pdev 2 is the
++	 * 2.4 GHz phy, which in DBS is where our vdev lives.
++	 */
++	/* the one the host fills; the firmware takes buffers out of it */
++	{ "rx_refill",   5, 2, 0,  512, 2, 0, 0, 0, 0, 0 },
++	/* and the two it posts them into, one per rxdma, which stay empty on our side */
++	{ "rx_mac0",     0, 1, 1, 1024, 2, 0, 0, 0, 0, 0 },
++	{ "rx_mac1",     0, 1, 2, 1024, 2, 0, 0, 0, 0, 0 },
++	/* where the hardware reports what went wrong, per mac */
++	{ "rxdma_err0",  7, 0, 1,  128, 8, 0, 0, 0, 0, 0 },
++	{ "rxdma_err1",  7, 0, 2,  128, 8, 0, 0, 0, 0, 0 },
++	/* and the status rings, which the host fills, also per mac */
++	{ "mon_stat0",   1, 1, 1,  128, 2, 0, 0, 0, 0, 0 },
++	{ "mon_stat1",   1, 1, 2,  128, 2, 0, 0, 0, 0, 0 },
++};
++static int g_lmac_ready;
++
++/*
++ * Keep the refill ring stocked.
++ *
++ * k143 settled what had been eating the scan: with a hundred and twenty-eight buffers it heard one
++ * network, with four hundred and eighty it heard five again. The firmware spends a buffer on every
++ * frame it receives — including the management frames it then forwards to us over WMI — so a ring
++ * filled once at setup is empty within a second or two of a busy room, and after that the radio is
++ * deaf in every sense that matters.
++ *
++ * The proper cycle returns each buffer after its frame has been read out of the destination ring.
++ * Nothing is arriving there yet, so until it does the buffers are gone once given, and the honest
++ * stand-in is a large pool handed over a few hundred at a time: two thousand and forty-eight of them,
++ * four megabytes, posted as the firmware takes what is there.
++ *
++ * A source ring is full when the head is one entry behind the tail, so the room available is
++ * (tail - head - esz) modulo the ring's size in words.
++ */
++static void
++dp_refill(void)
++{
++	struct lmac_ring *rf = &g_lmac[0];
++	if (!g_lmac_ready || !g_rxbuf_va || g_rx_next >= LMAC_RX_POOL) {
++		return;
++	}
++	uint32_t words = rf->entries * rf->esz;
++	uint32_t hp = *(volatile uint32_t *)rf->ptr_va;
++	uint32_t tp = *(volatile uint32_t *)(rf->ptr_va + 4u);
++	if (hp >= words || tp >= words) {
++		return;
++	}
++	uint32_t room = (tp + words - hp) % words;
++	if (room < rf->esz * 2u) {
++		return;                                                 /* nothing worth doing yet */
++	}
++	uint32_t posted = 0;
++	while (room > rf->esz && g_rx_next < LMAC_RX_POOL) {
++		uint64_t b = g_rxbuf_pa + (uint64_t)g_rx_next * LMAC_RX_BUFSZ;
++		volatile uint32_t *e = (volatile uint32_t *)(rf->va + hp * 4u);
++		e[0] = (uint32_t)b;
++		e[1] = (uint32_t)((b >> 32) & 0xffu) | (3u << 8) | (g_rx_next << 11);
++		hp += rf->esz;
++		if (hp >= words) {
++			hp = 0;
++		}
++		room -= rf->esz;
++		g_rx_next++;
++		posted++;
++	}
++	if (posted) {
++		__asm__ volatile ("dsb sy" ::: "memory");
++		*(volatile uint32_t *)rf->ptr_va = hp;
++		g_rx_posted += posted;
++	}
++}
++
+ static void
+ dp_rx_poll(void)
+ {
++	dp_refill();
+ 	for (uint32_t i = 0; i < g_reo_dst_n; i++) {
+ 		struct dp_ring *r = &g_reo_dst[i];
+ 		uint32_t words = r->esz * r->entries;
+@@ -3575,44 +3671,6 @@ wifi_dp(void)
+  * 32-bit words each, whose addresses travel in the same message.
+  */
+ 
+-static struct lmac_ring {
+-	const char *name;
+-	uint32_t htt_id, htt_type, pdev, entries, esz;  /* esz in 32-bit words */
+-	uint64_t pa, hp_pa, tp_pa;
+-	vm_offset_t va, ptr_va;
+-} g_lmac[LMAC_NRINGS] = {
+-	/*
+-	 * How QCA6390 wants its receive rings, which is not how we have been giving them.
+-	 *
+-	 * ath11k_dp_tx_get_ring_id_type says it in a comment: "for QCA6390, host fills rx buffer to fw and
+-	 * fw fills to rxbuf ring for each rxdma". The chip has rx_mac_buf_ring set, and that changes the
+-	 * whole shape. The ring the host fills is not handed over as a hardware ring at all — it goes as
+-	 * HTT_HOST1_TO_FW_RXBUF_RING, software to software, with the pdev field left at the bare mac id.
+-	 * The firmware takes empty buffers out of it and posts them into one hardware ring per rxdma, and
+-	 * those are the rings that carry HTT_RXDMA_HOST_BUF_RING, one for each of the two macs.
+-	 *
+-	 * We were handing our one filled ring over as HTT_RXDMA_HOST_BUF_RING on pdev 1 and never creating
+-	 * the per-rxdma rings at all. So the firmware had nowhere to take buffers from, which is why k137
+-	 * and k138 found the refill ring's tail at zero with the head at 256: not one buffer consumed, and
+-	 * every ring downstream of it empty, exception and release rings included.
+-	 *
+-	 * Two macs means two of everything downstream: num_rxdma_per_pdev is 2 on this chip, so the error
+-	 * ring and the monitor status ring each exist twice, on pdev 1 and pdev 2 — and pdev 2 is the
+-	 * 2.4 GHz phy, which in DBS is where our vdev lives.
+-	 */
+-	/* the one the host fills; the firmware takes buffers out of it */
+-	{ "rx_refill",   5, 2, 0,  512, 2, 0, 0, 0, 0, 0 },
+-	/* and the two it posts them into, one per rxdma, which stay empty on our side */
+-	{ "rx_mac0",     0, 1, 1, 1024, 2, 0, 0, 0, 0, 0 },
+-	{ "rx_mac1",     0, 1, 2, 1024, 2, 0, 0, 0, 0, 0 },
+-	/* where the hardware reports what went wrong, per mac */
+-	{ "rxdma_err0",  7, 0, 1,  128, 8, 0, 0, 0, 0, 0 },
+-	{ "rxdma_err1",  7, 0, 2,  128, 8, 0, 0, 0, 0, 0 },
+-	/* and the status rings, which the host fills, also per mac */
+-	{ "mon_stat0",   1, 1, 1,  128, 2, 0, 0, 0, 0, 0 },
+-	{ "mon_stat1",   1, 1, 2,  128, 2, 0, 0, 0, 0, 0 },
+-};
+-static int g_lmac_ready;
+ 
+ /*
+  * Where did the frames go?
+@@ -3710,7 +3768,7 @@ dp_lmac_rings(void)
+ 	}
+ 	vm_offset_t bva;
+ 	uint64_t bpa;
+-	if (dp_alloc(LMAC_RX_BUFS * LMAC_RX_BUFSZ, 0x1000, &bva, &bpa) != 0) {
++	if (dp_alloc(LMAC_RX_POOL * LMAC_RX_BUFSZ, 0x1000, &bva, &bpa) != 0) {
+ 		return;
+ 	}
+ 	g_rxbuf_va = bva;                                               /* the frames land in here */
+@@ -3726,7 +3784,9 @@ dp_lmac_rings(void)
+ 	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	*(volatile uint32_t *)(rf->ptr_va) = filled * rf->esz;          /* head, in words */
+-	printf("SWEET DP: refill ring filled, %u buffers of %u bytes at %#llx\n", filled, LMAC_RX_BUFSZ, bpa);
++	g_rx_next = filled;
++	printf("SWEET DP: refill ring filled, %u of %u buffers of %u bytes at %#llx\n", filled, LMAC_RX_POOL,
++	    LMAC_RX_BUFSZ, bpa);
+ 
+ 	/*
+ 	 * And the monitor status ring, which also needs buffers — always, even here.

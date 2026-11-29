@@ -406,3 +406,27 @@ Possibili ragioni, in ordine: nessun frame dati ci viene davvero mandato
 (EAPOL perso a -82 dBm); oppure arriva e il REO lo scarta perché il peer non
 ha una coda per quel TID a livello dati; oppure va rifornito l'anello di
 refill, che adesso è vuoto perché il firmware ha preso tutto.
+
+## 1297, 1298 — era fame di buffer
+
+La scansione sentiva sempre meno reti: sei, tre, zero, due, due, una. Non era
+il driver che peggiorava, era la stanza che si riempiva.
+
+k143, con quattrocentottanta buffer invece di centoventotto: **cinque reti**,
+sette frame. Il firmware spende un buffer per **ogni** frame che riceve,
+compresi i management che poi ci inoltra via WMI. Un anello riempito una volta
+sola al setup si svuota in un secondo o due, e da lì in poi la radio è sorda
+in tutti i sensi che contano.
+
+Il ciclo giusto restituisce ogni buffer dopo che il frame è stato letto
+dall'anello di destinazione. Lì però non arriva ancora niente, quindi per ora
+un buffer è perso nel momento in cui lo si consegna, e il sostituto onesto è
+una riserva grande consegnata a ondate: duemilaquarantotto buffer, quattro
+megabyte, rimpinguati ogni volta che il firmware ne ha presi abbastanza da
+lasciare spazio. Il blocco degli anelli passa a otto megabyte.
+
+Un anello sorgente è pieno quando la testa è una voce dietro la coda, quindi
+lo spazio è `(coda - testa - esz)` modulo la dimensione in parole.
+
+Da sistemare quando la ricezione darà segni di vita: restituire i buffer letti
+invece di consumare la riserva.
