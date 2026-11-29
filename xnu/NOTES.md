@@ -173,3 +173,28 @@ quello che la tabella del firmware dice per `0x401e`: `0x203/16` e nient'altro.
 Il vecchio knob dentro la INIT si chiama ora `sweetinithw`, così i due non si
 pestano; `sweethw=<n>` è il modo chiesto dopo la ready, e 6 vuol dire non
 chiederlo.
+
+## 1285 — il vdev è partito
+
+k129. Modo DBS chiesto dopo l'evento ready, e la **prima** variante risponde:
+
+	vdev 0 start response: type 0 status 0 | chain 0x3 smps 3 mac 2 tx 2 rx 2 pwr 20
+	VDEV STARTED with [HE20_2G, LDPC, 2 streams]
+
+2412 MHz, entrambe le catene, venti dBm. Tutto quello che da k105 in poi
+abbiamo imputato al comando di start era il modo hardware.
+
+Quello che viene dopo è terreno nuovo. Mandiamo il frame di autenticazione e
+centosessantaquattro millisecondi dopo il firmware va in fault — stavolta
+**senza** la stringa "Asserted in", quindi un'eccezione e non un controllo — e
+l'ultimo comando che risulta aver cercato è il nostro, novantasei byte, cioè
+il management send. k130 ha ripetuto la prova con tutto il percorso dati
+costruito (`sweetdp=4`, anelli LMAC, refill, consegna al firmware) ed è morto
+nello stesso punto al millisecondo: gli anelli mancanti non c'entrano.
+
+Due mosse. Tre secondi di silenzio dopo lo start, in cui si polla e non si
+manda niente: separano una volta per tutte "è il vdev da solo" da "è il
+frame". E gli id dei descrittori di management che ripartono da zero come
+l'idr di ath11k invece che da 0x1000: un token che il firmware si limita a
+rimandare indietro non costa niente in un senso o nell'altro, ma un token con
+cui indicizza una tabella costa tutto, e noi gli passavamo 4097.

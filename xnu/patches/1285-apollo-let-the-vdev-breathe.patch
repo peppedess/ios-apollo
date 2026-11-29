@@ -1,0 +1,50 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 8453b98..57f6806 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2403,7 +2403,13 @@ wifi_scan(void)
+  */
+ static vm_offset_t g_mgmt_va;
+ static uint64_t g_mgmt_pa;
+-static uint32_t g_mgmt_desc = 0x1000;
++/*
++ * ath11k hands out management descriptor ids from an idr that starts at zero and is capped at five
++ * hundred and twelve pending frames. We were starting at 0x1000 and sending 4097, which is a fine
++ * opaque token if the firmware only echoes it back and a very bad one if it indexes a table with it.
++ * Start where ath11k starts.
++ */
++static uint32_t g_mgmt_desc;
+ 
+ static int
+ wifi_mgmt_buf(void)
+@@ -2575,6 +2581,30 @@ wifi_vdev_start_sweep(uint32_t freq)
+ 		printf("SWEET WMI:   [%s] -> status %u\n", vs[i].what, g_htc.vdev_start_status);
+ 		if (g_htc.vdev_start_status == 0) {
+ 			printf("SWEET WMI: VDEV STARTED with [%s]\n", vs[i].what);
++			/*
++			 * Let it breathe before saying anything else.
++			 *
++			 * k129 and k130 both started the vdev and then died a hundred and sixty-four
++			 * milliseconds later, to the millisecond, with the authentication frame sent in
++			 * between. The firmware's own record of the last command it looked up was ours,
++			 * ninety-six bytes, which is the management send; and the crash carries no
++			 * "Asserted in" string, so it is a fault and not a check. But a hundred and
++			 * sixty-four milliseconds is also about two beacon intervals, and k130 ran with
++			 * the whole data path up and died in exactly the same place, so "the rings were
++			 * missing" is already ruled out.
++			 *
++			 * What is not ruled out is the vdev on its own. Three seconds of quiet here, with
++			 * the rings polled and nothing sent, separate the two for good: if the firmware is
++			 * still alive at the end of it, the management frame is the thing that kills it,
++			 * and if it is not, the frame was never involved.
++			 */
++			volatile int quiet = 0;
++			(void)wifi_wait(&quiet, 3000, "watching the started vdev");
++			printf("SWEET WMI: three seconds after the vdev started, the firmware is %s\n",
++			    g_sysfail ? "DEAD" : "alive");
++			if (g_sysfail) {
++				return -1;
++			}
+ 			return 0;
+ 		}
+ 		if (g_sysfail) {
