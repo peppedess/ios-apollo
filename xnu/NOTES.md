@@ -334,3 +334,33 @@ Le due piste aperte, in ordine:
 2. **MSI e soglie.** Mandiamo `ring_msi_addr`, `msi_data`, `intr_info` e
    `info2` tutti a zero; ath11k li riempie, e la soglia bassa di `info2` è
    come un anello software→hardware chiede altri buffer.
+
+## 1293 — gli anelli di ricezione come li vuole QCA6390
+
+Riempire l'anello di stato del monitor (1292) non è servito: k138 mostra
+ancora testa 256 e **coda zero** sull'anello di refill, nessun buffer preso.
+Il firmware da quell'anello non li avrebbe presi comunque.
+
+Il perché sta in un commento dentro `ath11k_dp_tx_get_ring_id_type`:
+
+> for QCA6390, host fills rx buffer to fw and fw fills to rxbuf ring for each
+> rxdma
+
+Il chip ha `rx_mac_buf_ring = true` — l'avevo annotato come `false`, ed era
+sbagliato — e questo cambia tutta la forma della consegna:
+
+- l'anello che riempie l'host **non** è un anello hardware: va consegnato come
+  `HTT_HOST1_TO_FW_RXBUF_RING` (id 5), tipo **software→software** (2), con il
+  campo pdev al mac id **nudo** (0), non mac id + 1;
+- il firmware ne tira fuori i buffer vuoti e li mette lui in **un anello
+  hardware per rxdma**: quelli portano `HTT_RXDMA_HOST_BUF_RING` (id 0), tipo
+  software→hardware (1), uno per mac, pdev 1 e pdev 2.
+
+Noi consegnavamo l'unico anello pieno come `HTT_RXDMA_HOST_BUF_RING` su
+pdev 1, e gli anelli per-rxdma non li creavamo affatto. Il firmware non aveva
+da dove prendere buffer né dove mettere i frame: tutto quello che sta a valle
+vuoto — anello di eccezione e di rilascio compresi — discende da lì.
+
+Due mac vogliono due di tutto a valle (`num_rxdma_per_pdev = 2`), quindi
+l'anello degli errori e quello di stato esistono ora in due copie, pdev 1 e
+pdev 2. **Pdev 2 è la phy a 2,4 GHz**, che in DBS è dove vive il nostro vdev.

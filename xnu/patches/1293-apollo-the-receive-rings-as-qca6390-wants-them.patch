@@ -1,0 +1,126 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 103919e..5eb9183 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3172,7 +3172,7 @@ dp_ring_init(struct dp_ring *r)
+ }
+ 
+ /* ath11k_hw_ipq8074_reo_setup, which the QCA6390 uses too */
+-#define LMAC_NRINGS     3u
++#define LMAC_NRINGS     7u
+ #define LMAC_RX_BUFS    128u
+ #define LMAC_RX_BUFSZ   2048u
+ 
+@@ -3424,16 +3424,40 @@ wifi_dp(void)
+ 
+ static struct lmac_ring {
+ 	const char *name;
+-	uint32_t htt_id, htt_type, entries, esz;        /* esz in 32-bit words */
++	uint32_t htt_id, htt_type, pdev, entries, esz;  /* esz in 32-bit words */
+ 	uint64_t pa, hp_pa, tp_pa;
+ 	vm_offset_t va, ptr_va;
+ } g_lmac[LMAC_NRINGS] = {
+-	/* HTT_RXDMA_HOST_BUF_RING, software to hardware: where the firmware takes empty buffers from */
+-	{ "rx_refill",   0, 1, 512, 2, 0, 0, 0, 0, 0 },
+-	/* HTT_RXDMA_NON_MONITOR_DEST_RING, hardware to software: where it reports what went wrong */
+-	{ "rxdma_err",   7, 0, 128, 8, 0, 0, 0, 0, 0 },
+-	/* HTT_RXDMA_MONITOR_STATUS_RING, software to hardware */
+-	{ "mon_status",  1, 1, 128, 2, 0, 0, 0, 0, 0 },
++	/*
++	 * How QCA6390 wants its receive rings, which is not how we have been giving them.
++	 *
++	 * ath11k_dp_tx_get_ring_id_type says it in a comment: "for QCA6390, host fills rx buffer to fw and
++	 * fw fills to rxbuf ring for each rxdma". The chip has rx_mac_buf_ring set, and that changes the
++	 * whole shape. The ring the host fills is not handed over as a hardware ring at all — it goes as
++	 * HTT_HOST1_TO_FW_RXBUF_RING, software to software, with the pdev field left at the bare mac id.
++	 * The firmware takes empty buffers out of it and posts them into one hardware ring per rxdma, and
++	 * those are the rings that carry HTT_RXDMA_HOST_BUF_RING, one for each of the two macs.
++	 *
++	 * We were handing our one filled ring over as HTT_RXDMA_HOST_BUF_RING on pdev 1 and never creating
++	 * the per-rxdma rings at all. So the firmware had nowhere to take buffers from, which is why k137
++	 * and k138 found the refill ring's tail at zero with the head at 256: not one buffer consumed, and
++	 * every ring downstream of it empty, exception and release rings included.
++	 *
++	 * Two macs means two of everything downstream: num_rxdma_per_pdev is 2 on this chip, so the error
++	 * ring and the monitor status ring each exist twice, on pdev 1 and pdev 2 — and pdev 2 is the
++	 * 2.4 GHz phy, which in DBS is where our vdev lives.
++	 */
++	/* the one the host fills; the firmware takes buffers out of it */
++	{ "rx_refill",   5, 2, 0,  512, 2, 0, 0, 0, 0, 0 },
++	/* and the two it posts them into, one per rxdma, which stay empty on our side */
++	{ "rx_mac0",     0, 1, 1, 1024, 2, 0, 0, 0, 0, 0 },
++	{ "rx_mac1",     0, 1, 2, 1024, 2, 0, 0, 0, 0, 0 },
++	/* where the hardware reports what went wrong, per mac */
++	{ "rxdma_err0",  7, 0, 1,  128, 8, 0, 0, 0, 0, 0 },
++	{ "rxdma_err1",  7, 0, 2,  128, 8, 0, 0, 0, 0, 0 },
++	/* and the status rings, which the host fills, also per mac */
++	{ "mon_stat0",   1, 1, 1,  128, 2, 0, 0, 0, 0, 0 },
++	{ "mon_stat1",   1, 1, 2,  128, 2, 0, 0, 0, 0, 0 },
+ };
+ static int g_lmac_ready;
+ 
+@@ -3569,24 +3593,26 @@ dp_lmac_rings(void)
+ 	 * Same entry format as the data ring: address low, then the top eight bits of the address with
+ 	 * the buffer manager in bits 8 to 10 and the cookie above it.
+ 	 */
+-	struct lmac_ring *ms = &g_lmac[2];
+-	vm_offset_t sva;
+-	uint64_t spa;
+-	if (dp_alloc(LMAC_RX_BUFS * LMAC_RX_BUFSZ, 0x1000, &sva, &spa) != 0) {
+-		return;
+-	}
+-	(void)sva;
+-	uint32_t sfilled = 0;
+-	for (uint32_t i = 0; i < LMAC_RX_BUFS && i + 1 < ms->entries; i++) {
+-		uint64_t b = spa + (uint64_t)i * LMAC_RX_BUFSZ;
+-		volatile uint32_t *e = (volatile uint32_t *)(ms->va + i * 8u);
+-		e[0] = (uint32_t)b;
+-		e[1] = (uint32_t)((b >> 32) & 0xffu) | (3u << 8) | (i << 11);
+-		sfilled++;
++	for (uint32_t k = 5; k <= 6; k++) {                             /* one status ring per mac */
++		struct lmac_ring *ms = &g_lmac[k];
++		vm_offset_t sva;
++		uint64_t spa;
++		if (dp_alloc(LMAC_RX_BUFS * LMAC_RX_BUFSZ, 0x1000, &sva, &spa) != 0) {
++			return;
++		}
++		(void)sva;
++		uint32_t sfilled = 0;
++		for (uint32_t i = 0; i < LMAC_RX_BUFS && i + 1 < ms->entries; i++) {
++			uint64_t b = spa + (uint64_t)i * LMAC_RX_BUFSZ;
++			volatile uint32_t *e = (volatile uint32_t *)(ms->va + i * 8u);
++			e[0] = (uint32_t)b;
++			e[1] = (uint32_t)((b >> 32) & 0xffu) | (3u << 8) | (i << 11);
++			sfilled++;
++		}
++		__asm__ volatile ("dsb sy" ::: "memory");
++		*(volatile uint32_t *)(ms->ptr_va) = sfilled * ms->esz;
++		printf("SWEET DP: %s filled, %u buffers at %#llx\n", ms->name, sfilled, spa);
+ 	}
+-	__asm__ volatile ("dsb sy" ::: "memory");
+-	*(volatile uint32_t *)(ms->ptr_va) = sfilled * ms->esz;
+-	printf("SWEET DP: monitor status ring filled, %u buffers at %#llx\n", sfilled, spa);
+ }
+ 
+ /*
+@@ -3605,16 +3631,17 @@ wifi_htt_rings(void)
+ 		struct lmac_ring *r = &g_lmac[i];
+ 		uint32_t m[13];
+ 		memset(m, 0, sizeof(m));
+-		m[0] = 0xbu | (1u << 8) | (r->htt_id << 16) | (r->htt_type << 24);
++		m[0] = 0xbu | (r->pdev << 8) | (r->htt_id << 16) | (r->htt_type << 24);
+ 		m[1] = (uint32_t)r->pa;
+ 		m[2] = (uint32_t)(r->pa >> 32);
+ 		m[3] = (r->entries * r->esz) | (r->esz << 16) | (r->htt_type == 1u ? (1u << 25) : 0u);
++		/* LOOP_CNT_DIS on the software-to-hardware rings, as ath11k sets it */
+ 		m[4] = (uint32_t)r->hp_pa;
+ 		m[5] = (uint32_t)(r->hp_pa >> 32);
+ 		m[6] = (uint32_t)r->tp_pa;
+ 		m[7] = (uint32_t)(r->tp_pa >> 32);
+-		printf("SWEET HTT: ring setup %s: id %u type %u base %#llx, %u entries of %u words\n", r->name,
+-		    r->htt_id, r->htt_type, r->pa, r->entries, r->esz);
++		printf("SWEET HTT: ring setup %s: pdev %u id %u type %u base %#llx, %u entries of %u words\n",
++		    r->name, r->pdev, r->htt_id, r->htt_type, r->pa, r->entries, r->esz);
+ 		htc_send(&g_ce4, g_htc.htt_eid, (const uint8_t *)m, sizeof(m));
+ 		volatile int settled = 0;
+ 		(void)wifi_wait(&settled, 100, "after a ring setup");
