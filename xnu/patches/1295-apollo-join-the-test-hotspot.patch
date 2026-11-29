@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 7237255..0b5514f 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -1962,6 +1962,7 @@ struct vdev_start_variant {
+ 	uint32_t freq;                                                  /* 0: whatever the scan found */
+ };
+ static void wifi_vdev_start(uint32_t freq, const struct vdev_start_variant *v);
++#define WIFI_TARGET_SSID "Pixel_7156"    /* the hotspot this work is being tested against */
+ static void dp_lmac_rings(void);
+ static void dp_census(const char *when);
+ static void wifi_htt_rings(void);
+@@ -2911,6 +2912,23 @@ wifi_join(void)
+ 			best = i;
+ 		}
+ 	}
++	/*
++	 * And if the network we are here for is on the air, take that one whatever the signal says.
++	 *
++	 * k140 associated with a stranger's access point at -82 dBm, because the only two networks the
++	 * scan heard that run were both far away. That is no way to test a handshake: the first message
++	 * of a four-way is a single data frame and losing it looks exactly like not receiving it at all.
++	 * WIFI_TARGET_SSID is a hotspot put up next to the phone for this work, so when it is in the list
++	 * it wins outright.
++	 */
++	for (uint32_t i = 0; i < g_nnets; i++) {
++		if (strncmp(g_net_ssid[i], WIFI_TARGET_SSID, sizeof(WIFI_TARGET_SSID)) == 0) {
++			best = i;
++			printf("SWEET WIFI: the network we came for is here: %s at %d dBm\n",
++			    g_net_ssid[i], g_net_rssi[i]);
++			break;
++		}
++	}
+ 	if (best == WIFI_MAX_NETS) {
+ 		printf("SWEET WIFI: nothing to join\n");
+ 		return;
