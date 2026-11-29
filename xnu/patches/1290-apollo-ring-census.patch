@@ -1,0 +1,73 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 745e140..d29e7dd 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -1963,6 +1963,7 @@ struct vdev_start_variant {
+ };
+ static void wifi_vdev_start(uint32_t freq, const struct vdev_start_variant *v);
+ static void dp_lmac_rings(void);
++static void dp_census(const char *when);
+ static void wifi_htt_rings(void);
+ static void wifi_scan(void);
+ 
+@@ -3073,8 +3074,12 @@ wifi_join(void)
+ 	};
+ 	wifi_peer_assoc(g_nets[best], g_htc.assoc_aid, g_htc.assoc_caps, all_rates, 12);
+ 	wifi_vdev_up(g_nets[best], g_htc.assoc_aid);
++	dp_census("up+0s");
+ 	volatile int settled = 0;
+-	(void)wifi_wait(&settled, 5000, "with the vdev up");
++	(void)wifi_wait(&settled, 2000, "with the vdev up");
++	dp_census("up+2s");
++	(void)wifi_wait(&settled, 3000, "still with the vdev up");
++	dp_census("up+5s");
+ 	printf("SWEET WIFI: five seconds after the vdev came up, the firmware is %s\n",
+ 	    g_sysfail ? "DEAD" : "alive");
+ }
+@@ -3192,6 +3197,8 @@ dp_ring_init(struct dp_ring *r)
+  */
+ static struct dp_ring g_reo_dst[4];
+ static uint32_t g_reo_dst_n, g_reo_tp[4], g_rx_shown;
++static struct dp_ring g_allrings[16];
++static uint32_t g_allrings_n;
+ static vm_offset_t g_rxbuf_va;
+ static uint64_t g_rxbuf_pa;
+ 
+@@ -3233,6 +3240,27 @@ dp_rx_poll(void)
+ 	}
+ }
+ 
++/*
++ * Where did the frames go?
++ *
++ * k135 read the four destination rings for five seconds after the vdev came up and found them empty,
++ * so either nothing is arriving or it is arriving somewhere else. Every ring keeps its head and tail
++ * in two registers at r2, and the hardware also writes the head of a destination ring to a shadow
++ * word in host memory. Print all three for every ring we built, once a second: a ring whose head has
++ * moved is a ring the hardware has put something in, and that is enough to say whether the receive
++ * path is dead or merely pointed elsewhere — at the exception ring, say, or the release ring, which
++ * is where a frame goes when its peer has no reorder queue for the traffic identifier it arrived on.
++ */
++static void
++dp_census(const char *when)
++{
++	for (uint32_t i = 0; i < g_allrings_n; i++) {
++		struct dp_ring *r = &g_allrings[i];
++		printf("SWEET DP: %s %-11s id %3u hp %6u tp %6u shadow %6u\n", when, r->name, r->id,
++		    win_rd(r->r2 + 0), win_rd(r->r2 + 4), *(volatile uint32_t *)(g_rdp_va + r->id * 4u));
++	}
++}
++
+ static void
+ dp_reo_setup(void)
+ {
+@@ -3383,6 +3411,9 @@ wifi_dp(void)
+ 			dp_reo_setup();
+ 			dp_dscp_map();
+ 		}
++		if (g_allrings_n < 16) {
++			g_allrings[g_allrings_n++] = r[i];       /* for the census */
++		}
+ 		if (r[i].id <= 3 && g_reo_dst_n < 4) {
+ 			g_reo_dst[g_reo_dst_n] = r[i];           /* so something can read them later */
+ 			g_reo_tp[g_reo_dst_n] = 0;
