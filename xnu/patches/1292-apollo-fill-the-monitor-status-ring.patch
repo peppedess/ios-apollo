@@ -1,0 +1,48 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 878ad5d..103919e 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3550,6 +3550,43 @@ dp_lmac_rings(void)
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	*(volatile uint32_t *)(rf->ptr_va) = filled * rf->esz;          /* head, in words */
+ 	printf("SWEET DP: refill ring filled, %u buffers of %u bytes at %#llx\n", filled, LMAC_RX_BUFSZ, bpa);
++
++	/*
++	 * And the monitor status ring, which also needs buffers — always, even here.
++	 *
++	 * k137 said the receive path never starts: five seconds after the vdev came up, with the access
++	 * point talking to us, the data refill ring's head stood at 256 and its tail at zero. Not one
++	 * buffer taken. Every UMAC ring was at zero too, the exception and release rings included, so the
++	 * frames were not going somewhere else — they were not being received at all.
++	 *
++	 * ath11k_dp_rxdma_pdev_buf_setup fills two rings unconditionally and a third only when rxdma1 is
++	 * enabled, which on QCA6390 it is not. The two are the data refill ring, which we fill, and the
++	 * monitor status refill ring, which we hand to the firmware empty. A software-to-hardware ring
++	 * with no buffers in it is not a ring the hardware can skip: the status path wants somewhere to
++	 * put a descriptor for every PPDU it sees, and when it has nowhere the whole RXDMA stops — which
++	 * is exactly the shape of what k137 measured.
++	 *
++	 * Same entry format as the data ring: address low, then the top eight bits of the address with
++	 * the buffer manager in bits 8 to 10 and the cookie above it.
++	 */
++	struct lmac_ring *ms = &g_lmac[2];
++	vm_offset_t sva;
++	uint64_t spa;
++	if (dp_alloc(LMAC_RX_BUFS * LMAC_RX_BUFSZ, 0x1000, &sva, &spa) != 0) {
++		return;
++	}
++	(void)sva;
++	uint32_t sfilled = 0;
++	for (uint32_t i = 0; i < LMAC_RX_BUFS && i + 1 < ms->entries; i++) {
++		uint64_t b = spa + (uint64_t)i * LMAC_RX_BUFSZ;
++		volatile uint32_t *e = (volatile uint32_t *)(ms->va + i * 8u);
++		e[0] = (uint32_t)b;
++		e[1] = (uint32_t)((b >> 32) & 0xffu) | (3u << 8) | (i << 11);
++		sfilled++;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(ms->ptr_va) = sfilled * ms->esz;
++	printf("SWEET DP: monitor status ring filled, %u buffers at %#llx\n", sfilled, spa);
+ }
+ 
+ /*
