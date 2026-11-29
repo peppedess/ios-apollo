@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 5eb9183..7237255 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3593,7 +3593,26 @@ dp_lmac_rings(void)
+ 	 * Same entry format as the data ring: address low, then the top eight bits of the address with
+ 	 * the buffer manager in bits 8 to 10 and the cookie above it.
+ 	 */
+-	for (uint32_t k = 5; k <= 6; k++) {                             /* one status ring per mac */
++	/*
++	 * The monitor status rings stay empty and unhanded for now.
++	 *
++	 * k139 put the data path into the shape QCA6390 asks for and the radio went deaf: the scan
++	 * dwelled on all thirteen channels and came back with "0 networks in 0 frames", where k137 heard
++	 * six and k138 three. Not one management frame, which is the one thing that had never stopped
++	 * working. The firmware was alive throughout — the scan start, per-channel and completion events
++	 * all arrived — so it was listening and hearing nothing.
++	 *
++	 * Of everything k139 changed, the status ring on pdev 2 is the one that can do that. Pdev 2 is the
++	 * 2.4 GHz mac, the scan is on 2.4 GHz, and a monitor status ring handed over with no filter behind
++	 * it is an invitation for the RXDMA to divert what it receives into the status path. ath11k always
++	 * follows the handover with a RX_RING_SELECTION_CFG carrying a default filter; we have no such
++	 * message yet, so the honest thing is not to offer the rings at all.
++	 *
++	 * sweetmon=1 puts them back when there is a filter to go with them.
++	 */
++	uint32_t mon = 0;
++	(void)PE_parse_boot_argn("sweetmon", &mon, sizeof(mon));
++	for (uint32_t k = 5; mon && k <= 6; k++) {                      /* one status ring per mac */
+ 		struct lmac_ring *ms = &g_lmac[k];
+ 		vm_offset_t sva;
+ 		uint64_t spa;
+@@ -3627,8 +3646,13 @@ wifi_htt_rings(void)
+ 		printf("SWEET HTT: not handing over the LMAC rings\n");
+ 		return;
+ 	}
++	uint32_t mon = 0;
++	(void)PE_parse_boot_argn("sweetmon", &mon, sizeof(mon));
+ 	for (uint32_t i = 0; i < LMAC_NRINGS; i++) {
+ 		struct lmac_ring *r = &g_lmac[i];
++		if (r->htt_id == 1u && !mon) {
++			continue;                                       /* no filter for it yet, see above */
++		}
+ 		uint32_t m[13];
+ 		memset(m, 0, sizeof(m));
+ 		m[0] = 0xbu | (r->pdev << 8) | (r->htt_id << 16) | (r->htt_type << 24);

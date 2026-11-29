@@ -364,3 +364,23 @@ vuoto — anello di eccezione e di rilascio compresi — discende da lì.
 Due mac vogliono due di tutto a valle (`num_rxdma_per_pdev = 2`), quindi
 l'anello degli errori e quello di stato esistono ora in due copie, pdev 1 e
 pdev 2. **Pdev 2 è la phy a 2,4 GHz**, che in DBS è dove vive il nostro vdev.
+
+## 1294 — k139 ha reso la radio sorda, e perché
+
+La forma nuova (1293) ha avuto un effetto netto e inatteso: **zero reti**.
+
+	[76.182] SCAN COMPLETE, 0 networks in 0 frames
+
+k137 ne sentiva sei, k138 tre. Nemmeno un frame di management — l'unica cosa
+che non aveva mai smesso di funzionare. E il firmware era vivo tutto il tempo:
+evento di start, un evento per canale, completamento, tutti puntuali. Stava
+ascoltando e non sentiva niente.
+
+Di tutto quello che k139 ha cambiato, l'anello di stato su **pdev 2** è quello
+che può farlo: pdev 2 è il mac a 2,4 GHz, la scansione è a 2,4 GHz, e un
+anello di stato consegnato **senza un filtro dietro** è un invito a dirottare
+nella via di stato quello che si riceve. ath11k dopo la consegna manda sempre
+un `RX_RING_SELECTION_CFG` con un filtro di default; noi quel messaggio non ce
+l'abbiamo ancora, quindi la cosa onesta è non offrire affatto quegli anelli.
+
+`sweetmon=1` li rimette, buffer e consegna, quando ci sarà un filtro.
