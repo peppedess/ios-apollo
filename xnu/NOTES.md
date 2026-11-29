@@ -384,3 +384,25 @@ un `RX_RING_SELECTION_CFG` con un filtro di default; noi quel messaggio non ce
 l'abbiamo ancora, quindi la cosa onesta è non offrire affatto quegli anelli.
 
 `sweetmon=1` li rimette, buffer e consegna, quando ci sarà un filtro.
+
+## k140 — il percorso dati si muove, per la prima volta
+
+Tolti gli anelli di stato, la radio torna a sentire (2 reti) e la novità è
+questa:
+
+	up+0s rx_refill  htt 5  hp 256 tp 256
+
+**Coda uguale a testa: il firmware si è preso tutti e centoventotto i
+buffer.** Da k111 a k139 quella coda era rimasta a zero in ogni singola
+prova. La forma giusta della consegna (1293) era quella, e gli anelli di
+stato senza filtro (1294) erano il motivo della sordità.
+
+La catena completa regge: `VDEV STARTED`, `AUTHENTICATED`, `ASSOCIATED`
+(AID 6), `peer assoc`, `vdev up`. Questa volta l'unica rete decente sentita
+era a -82 dBm, quindi l'associazione è andata su una rete lontana.
+
+Cosa manca ancora: negli anelli di destinazione del REO non arriva nulla.
+Possibili ragioni, in ordine: nessun frame dati ci viene davvero mandato
+(EAPOL perso a -82 dBm); oppure arriva e il REO lo scarta perché il peer non
+ha una coda per quel TID a livello dati; oppure va rifornito l'anello di
+refill, che adesso è vuoto perché il firmware ha preso tutto.
