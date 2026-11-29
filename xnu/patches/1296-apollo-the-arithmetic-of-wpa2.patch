@@ -1,0 +1,151 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 0b5514f..a9a8254 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -28,6 +28,7 @@
+ #include <vm/pmap.h>
+ #include <vm/vm_kern.h>
+ #include <mach/mach_time.h>
++#include <libkern/crypto/sha1.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+@@ -1964,6 +1965,124 @@ struct vdev_start_variant {
+ static void wifi_vdev_start(uint32_t freq, const struct vdev_start_variant *v);
+ #define WIFI_TARGET_SSID "Pixel_7156"    /* the hotspot this work is being tested against */
+ static void dp_lmac_rings(void);
++
++/*
++ * The arithmetic of WPA2, which is all SHA-1 and nothing else.
++ *
++ * This kernel has SHA-1: libkern/crypto/sweet_sha1.c carries BearSSL's implementation and
++ * corecrypto_sha1.c wires SHA1Init, SHA1Update and SHA1Final to it, because SWEET has no corecrypto
++ * kext. Everything a four-way handshake needs is built from those three calls.
++ *
++ *	hmac_sha1   the keyed hash, RFC 2104: the key padded to sixty-four bytes, exclusive-ored with
++ *	            0x36 and then with 0x5c around two passes of SHA-1.
++ *	pbkdf2_sha1 the pairwise master key, which is what a passphrase becomes: four thousand and
++ *	            ninety-six iterations of hmac_sha1 per twenty-byte block, folded together, with the
++ *	            network's name as the salt. Thirty-two bytes, so two blocks and 8192 hashes.
++ *	wpa_prf     the key expansion of 802.11i: hmac_sha1 over the label, a zero byte, the data and a
++ *	            counter, concatenated until there are enough bytes.
++ *
++ * The pairwise transient key is wpa_prf of the master key over "Pairwise key expansion" with the two
++ * addresses in order and the two nonces in order; its first sixteen bytes confirm the handshake's
++ * message integrity codes and the next sixteen encrypt what the access point sends back.
++ */
++static void
++hmac_sha1(const uint8_t *key, uint32_t keylen, const uint8_t *data, uint32_t datalen, uint8_t out[20])
++{
++	uint8_t k[64], pad[64], inner[20];
++	SHA1_CTX c;
++	memset(k, 0, sizeof(k));
++	if (keylen > 64u) {
++		SHA1Init(&c);
++		SHA1Update(&c, key, keylen);
++		SHA1Final(k, &c);
++	} else {
++		memcpy(k, key, keylen);
++	}
++	for (uint32_t i = 0; i < 64u; i++) {
++		pad[i] = k[i] ^ 0x36u;
++	}
++	SHA1Init(&c);
++	SHA1Update(&c, pad, 64);
++	SHA1Update(&c, data, datalen);
++	SHA1Final(inner, &c);
++	for (uint32_t i = 0; i < 64u; i++) {
++		pad[i] = k[i] ^ 0x5cu;
++	}
++	SHA1Init(&c);
++	SHA1Update(&c, pad, 64);
++	SHA1Update(&c, inner, 20);
++	SHA1Final(out, &c);
++}
++
++static void
++pbkdf2_sha1(const char *pass, const char *salt, uint32_t iter, uint8_t *out, uint32_t outlen)
++{
++	uint32_t passlen = (uint32_t)strlen(pass), saltlen = (uint32_t)strlen(salt);
++	uint8_t block[64 + 4], u[20], t[20];
++	uint32_t done = 0, n = 1;
++	while (done < outlen) {
++		uint32_t sl = saltlen > 64u ? 64u : saltlen;
++		memcpy(block, salt, sl);
++		block[sl + 0] = (uint8_t)(n >> 24);
++		block[sl + 1] = (uint8_t)(n >> 16);
++		block[sl + 2] = (uint8_t)(n >> 8);
++		block[sl + 3] = (uint8_t)n;
++		hmac_sha1((const uint8_t *)pass, passlen, block, sl + 4u, u);
++		memcpy(t, u, 20);
++		for (uint32_t i = 1; i < iter; i++) {
++			hmac_sha1((const uint8_t *)pass, passlen, u, 20, u);
++			for (uint32_t j = 0; j < 20u; j++) {
++				t[j] ^= u[j];
++			}
++		}
++		uint32_t take = outlen - done > 20u ? 20u : outlen - done;
++		memcpy(out + done, t, take);
++		done += take;
++		n++;
++	}
++}
++
++static void
++wpa_prf(const uint8_t *key, uint32_t keylen, const char *label, const uint8_t *data, uint32_t datalen,
++    uint8_t *out, uint32_t outlen)
++{
++	uint8_t buf[128], digest[20];
++	uint32_t ll = (uint32_t)strlen(label), done = 0, counter = 0;
++	while (done < outlen) {
++		uint32_t o = 0;
++		memcpy(buf + o, label, ll);
++		o += ll;
++		buf[o++] = 0;
++		memcpy(buf + o, data, datalen);
++		o += datalen;
++		buf[o++] = (uint8_t)counter;
++		hmac_sha1(key, keylen, buf, o, digest);
++		uint32_t take = outlen - done > 20u ? 20u : outlen - done;
++		memcpy(out + done, digest, take);
++		done += take;
++		counter++;
++	}
++}
++
++/*
++ * The passphrase of the hotspot this work is tested against. It is a throwaway network put up for the
++ * purpose and taken down afterwards; nothing else is reachable with it.
++ */
++#define WIFI_TARGET_PSK "53954255"
++
++static uint8_t g_pmk[32];
++static int g_pmk_ready;
++
++static void
++wifi_pmk(const char *ssid)
++{
++	uint64_t t0 = mach_absolute_time();
++	pbkdf2_sha1(WIFI_TARGET_PSK, ssid, 4096, g_pmk, sizeof(g_pmk));
++	g_pmk_ready = 1;
++	uint64_t t1 = mach_absolute_time();
++	printf("SWEET WPA: pairwise master key for \"%s\": %02x %02x %02x %02x %02x %02x %02x %02x (%llu ticks)\n",
++	    ssid, g_pmk[0], g_pmk[1], g_pmk[2], g_pmk[3], g_pmk[4], g_pmk[5], g_pmk[6], g_pmk[7], t1 - t0);
++}
+ static void dp_census(const char *when);
+ static void wifi_htt_rings(void);
+ static void wifi_scan(void);
+@@ -2937,6 +3056,13 @@ wifi_join(void)
+ 	printf("SWEET WIFI: joining \"%s\" at %02x:%02x:%02x:%02x:%02x:%02x, channel %u (%u MHz), %d dBm\n",
+ 	    g_net_ssid[best], g_nets[best][0], g_nets[best][1], g_nets[best][2], g_nets[best][3],
+ 	    g_nets[best][4], g_nets[best][5], g_net_chan[best], freq, g_net_rssi[best]);
++	/*
++	 * Turn the passphrase into the pairwise master key now, before anything else needs it. Four
++	 * thousand and ninety-six iterations of HMAC-SHA-1 per twenty-byte block, two blocks: eight
++	 * thousand hashes, which is worth timing once. The first eight bytes are printed so the value
++	 * can be checked against the same computation done anywhere else.
++	 */
++	wifi_pmk(g_net_ssid[best]);
+ 	/*
+ 	 * Let the scan finish settling first. k103 sent the vdev start one millisecond after the completion
+ 	 * event, while the firmware was still putting the scan away.
