@@ -1,0 +1,60 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index d42d3db..ac9c081 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3253,7 +3253,7 @@ wifi_join(void)
+ #define HAL_REO_BASE            0xa38000u
+ #define HAL_TCL_BASE            0xa44000u
+ #define HAL_WBM_BASE            0xa34000u
+-#define DP_RING_BLOCK           0x800000u   /* room for a real pool of receive buffers */
++#define DP_RING_BLOCK           0x300000u
+ /*
+  * 1024 link descriptors, not 32768. ath11k asks for 32768 — four megabytes in one piece on top of two
+  * passes of firmware segments, two MHI blocks and two copies of m3 — and k64 died trying. A thousand is
+@@ -3468,9 +3468,14 @@ dp_rx_poll(void)
+ 				printf("SWEET RX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+ 				    r->name, g_reo_tp[i], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+ 				uint32_t cookie = (e[1] >> 11) & 0x1fffffu;
+-				if (g_rxbuf_va && cookie < LMAC_RX_BUFS) {
+-					const volatile uint8_t *b =
+-					    (const volatile uint8_t *)(g_rxbuf_va + cookie * LMAC_RX_BUFSZ);
++				vm_offset_t bv = 0;
++				if (g_rxbuf_pa && cookie < LMAC_RX_POOL) {
++					/* one page at a time, only for a buffer a descriptor points at */
++					bv = ml_io_map((vm_offset_t)(g_rxbuf_pa + cookie * LMAC_RX_BUFSZ),
++					    LMAC_RX_BUFSZ);
++				}
++				if (bv) {
++					const volatile uint8_t *b = (const volatile uint8_t *)bv;
+ 					for (uint32_t o = 0; o < 128u; o += 16u) {
+ 						printf("SWEET RX:   buf %u +%03u: %02x %02x %02x %02x %02x %02x %02x %02x "
+ 						    "%02x %02x %02x %02x %02x %02x %02x %02x\n", cookie, o,
+@@ -3768,10 +3773,26 @@ dp_lmac_rings(void)
+ 	}
+ 	vm_offset_t bva;
+ 	uint64_t bpa;
+-	if (dp_alloc(LMAC_RX_POOL * LMAC_RX_BUFSZ, 0x1000, &bva, &bpa) != 0) {
++	/*
++	 * The receive buffers come straight out of the pool and are never mapped.
++	 *
++	 * k144 grew the ring block to eight megabytes to hold them and the kernel stopped dead at the
++	 * settle before INIT — no data path prints, no further log, exactly the way k64 died when it asked
++	 * ml_io_map for four megabytes in one piece. The comment about that is a dozen lines above this
++	 * one. One large mapping is the thing this machine will not do.
++	 *
++	 * It does not need to. All the firmware is given is a physical address per buffer, and all we ever
++	 * read is a buffer that a descriptor points at — rare, and mappable one page at a time when it
++	 * happens. So the pool is allocated and left alone: four megabytes of addresses, no virtual
++	 * mapping, and the ring block stays the three megabytes it has always been.
++	 */
++	(void)bva;
++	if (sweet_gpu_pool_alloc(LMAC_RX_POOL * LMAC_RX_BUFSZ, &bpa) != 0 ||
++	    bpa + LMAC_RX_POOL * LMAC_RX_BUFSZ > 0x100000000ull) {
++		printf("SWEET DP: no pool for the receive buffers\n");
+ 		return;
+ 	}
+-	g_rxbuf_va = bva;                                               /* the frames land in here */
++	g_rxbuf_va = 0;                                                 /* mapped on demand, never in bulk */
+ 	g_rxbuf_pa = bpa;
+ 	struct lmac_ring *rf = &g_lmac[0];
+ 	uint32_t filled = 0;
