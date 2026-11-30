@@ -1,0 +1,35 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index ac9c081..7b32995 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3425,10 +3425,18 @@ dp_refill(void)
+ 	if (hp >= words || tp >= words) {
+ 		return;
+ 	}
+-	uint32_t room = (tp + words - hp) % words;
++	/*
++	 * An empty source ring is the case the modulo gets wrong: head equal to tail means nothing is
++	 * outstanding and the whole ring is free, not that there is no room. ath11k_hal_srng_src_num_free
++	 * writes it as (tp > hp) ? tp - hp : size - hp + tp, less one entry so the head never catches the
++	 * tail — and k145 sat at head 960, tail 960 for the whole run, never posting a thing, because the
++	 * modulo said zero at exactly the moment there were four hundred and eighty slots going spare.
++	 */
++	uint32_t room = (tp > hp) ? (tp - hp) : (words - hp + tp);
+ 	if (room < rf->esz * 2u) {
+ 		return;                                                 /* nothing worth doing yet */
+ 	}
++	room -= rf->esz;                                                /* keep one entry between them */
+ 	uint32_t posted = 0;
+ 	while (room > rf->esz && g_rx_next < LMAC_RX_POOL) {
+ 		uint64_t b = g_rxbuf_pa + (uint64_t)g_rx_next * LMAC_RX_BUFSZ;
+@@ -3447,6 +3455,10 @@ dp_refill(void)
+ 		__asm__ volatile ("dsb sy" ::: "memory");
+ 		*(volatile uint32_t *)rf->ptr_va = hp;
+ 		g_rx_posted += posted;
++		if (g_rx_posted < 2048u && (g_rx_posted & 255u) < posted) {
++			printf("SWEET DP: posted %u more receive buffers, %u of %u used\n", posted,
++			    g_rx_next, LMAC_RX_POOL);
++		}
+ 	}
+ }
+ 
