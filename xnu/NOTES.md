@@ -932,3 +932,105 @@ Due spiegazioni, e 1333 le distingue in un giro:
   all'interfaccia. 1333 registra `set_bpf_tap`, che BPF chiama quando un
   descrittore si attacca e quando se ne stacca: se quella riga non compare mai,
   nessuno sta ascoltando e l'identificativo non c'entra.
+
+## k174–k178 — perché iOS non prende l'indirizzo che gli offrono
+
+Tre scoperte, una dietro l'altra.
+
+**Il cliente DHCP non è in ascolto quando la risposta arriva** (1333). La patch
+stampa l'identificativo di transazione nei due sensi e registra `set_bpf_tap`,
+che BPF chiama quando un descrittore si attacca all'interfaccia e quando se ne
+stacca. k174 dice tutto al millisecondo:
+
+	[62.681] net: en0 BPF tap mode 3: somebody is listening both ways
+	[62.681] apollo wifi: en0 out, 342 bytes, type 0800 to ff:ff:ff:ff:ff:ff
+	[62.681] net: en0 BPF tap mode 0: somebody is listening no more
+	[62.697] net: DHCP in  reply, xid d2459a23, yiaddr 192.168.1.253, flags 0000
+
+IPConfiguration apre un descrittore BPF, ci scrive il discover e lo richiude
+nello stesso millisecondo — BPF gli serve per mandare, perché finché il
+contratto non è concesso non c'è un indirizzo da cui mandare. Sedici
+millisecondi dopo arriva la risposta e non c'è nessuno attaccato a riceverla.
+Nemmeno lo stack IP può prenderla: è indirizzata a 192.168.1.253, l'indirizzo
+offerto, che non è ancora nostro.
+
+`bpf_attachd` chiama `dlil_set_bpf_tap` solo quando la lista dei descrittori
+era vuota, e `BPF_TAP_DISABLE` solo quando si svuota: quelle coppie 3/0 sono
+davvero zero → uno → zero. Non c'è nessun ascoltatore stabile.
+
+**Il bit di broadcast in uscita non va** (1334, k175). Un cliente che non sa
+ricevere a un indirizzo che non ha ancora alza quel flag e il servitore
+risponde a 255.255.255.255. La trama esce con `flags 8000` — e il router smette
+di rispondere del tutto, otto richieste in centosettanta secondi. Il sospetto è
+la somma di controllo UDP azzerata; 1335 la corregge invece come la RFC 1624
+(`HC' = ~(~HC + ~m + m')`) e sposta il rimedio dall'altra parte.
+
+**La risposta resa broadcast all'ingresso** (1335). È quel che fa un relay
+DHCP, e qui non costa niente perché la trama è già in mano nostra:
+destinazione di collegamento a tutti (così `ether_demux` la marca broadcast),
+destinazione IP a 255.255.255.255 (che `ip_input_check_interface` accetta
+sempre, in testa), somma IP corretta per le due parole mosse — verificata
+contro un ricalcolo completo, danno lo stesso numero — e somma UDP a zero, che
+il nostro `udp_input` legge come «non calcolata».
+
+In k177 funziona:
+
+	[70.188] net: DHCP out request, xid 1e737718
+	[70.206] net: DHCP in  reply, xid 1e737718, yiaddr 192.168.1.253
+	[70.206] net: DHCP in: the answer is made a broadcast (xid 1e737718)
+
+E iOS continua a chiedere. Due sonde in `udp_input` (1337) dicono dove va a
+finire, e in k178 la risposta è spiazzante:
+
+	[63.660] udp: a DHCP answer for 255.255.255.255, broadcast 1,
+	         mbuf flags 0x100, checksum 0000
+
+La riga «nessuno è legato alla porta 68» non compare. Quindi un socket c'era e
+la risposta gli è stata consegnata. **Il cliente l'ha avuta e non l'ha usata.**
+Resta da vedere, con `option 53` stampata nei due sensi (1338), se dopo
+l'offerta parte una request o un altro discover.
+
+## k176–k181 — la coda di trasmissione si ferma
+
+Scoperta per caso guardando perché il router rispondeva ai DISCOVER del driver
+e mai a quelli di iOS: la testa che scriviamo noi avanza, la coda che muove
+l'hardware no.
+
+	frame 11, 360 bytes, head  88 tail  80   ← l'ultimo consumato
+	frame 40, 360 bytes, head 320 tail  88   ← trenta trame mai spedite
+
+**Primo colpevole: la finestra dei registri senza lucchetto** (1336). Tutto
+sopra 0x80000 si raggiunge scrivendo in 0x310c quale finestra l'apertura mostra
+e poi toccando BAR + 0x80000 + lo scostamento. Due di queste in volo insieme si
+intrecciano: un thread posiziona la finestra, un altro la sposta, e l'accesso
+del primo finisce dove ha puntato il secondo. Dacché k165 ha dato alla
+ricezione un thread suo, il campanello della trasmissione e la lettura degli
+anelli corrono. Con lo spin lock lo stallo passa da undici trame a cinquanta —
+la corsa era reale e non era la sola cosa.
+
+**Non è il campanello perduto** (1337). Il thread di ricezione risuona la testa
+se la coda è ferma da mezzo secondo. In k178 l'ha risuonata ventiquattro volte
+su una coda che non si è mossa di un passo: l'hardware ha il descrittore e non
+lo prende.
+
+**Non è la lista dei descrittori di collegamento** (1339, 1340). Il censimento
+di tutti gli anelli, preso nell'istante dello stallo, dice:
+
+	tcl_data0   id  16  hp 88  tp 0  shadow 80
+	tx_comp0    id 106  hp  0  tp 128 shadow 128
+	wbm_rel     id 105  hp  0  tp 0   shadow 0
+
+`wbm_rel` è l'anello attraverso cui il software restituisce al WBM i
+descrittori di collegamento, e non è mai stato toccato — il che resta un difetto
+vero e da riparare. Ma la misura ha detto di no: con sedicimila descrittori
+invece di mille, k180 si è fermato dopo **una** trama invece che dopo undici.
+Peggio, non sedici volte meglio.
+
+**Dove resta la caccia.** I completamenti tornano e vengono drenati fino
+all'ultima voce; la testa che scriviamo si rilegge dal registro giusta;
+l'hardware semplicemente smette di consumare. I punti di arresto — 11, 14, 50,
+27, 10, 1 — non seguono il numero di trame né la loro forma, e la trama su cui
+si ferma è quasi sempre un DISCOVER da 360 byte diretto a tutti, che è anche
+l'unica trama in broadcast che iOS manda. Il prossimo esperimento è lì: una
+trama di pari lunghezza verso l'access point invece che verso tutti, e vedere
+se la coda continua a correre.
