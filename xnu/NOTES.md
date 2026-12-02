@@ -634,3 +634,35 @@ trenta byte prima ci sia un frame dati e sei byte prima l'inizio di uno SNAP.
 **Il riciclo acceso.** La 1304 ha dato ai buffer la strada del ritorno e ha
 lasciato in piedi la guardia in testa a `dp_refill` che tornava subito quando
 la riserva era spesa: il riciclo non è mai girato.
+
+## 1306/k152 — il messaggio 2 è andato nell'anello
+
+Niente panic, log fino a 191 s, e la sequenza intera:
+
+	[80.242] ASSOCIATED, association id 17
+	[81.252] SWEET WPA: EAPOL in, key info 0x8a pairwise ack
+	[81.252] SWEET WPA: pairwise transient key: signing 2a 4d 05 4d, traffic 03 3c 52 47
+	[81.252] SWEET WPA: sending EAPOL key info 0x10a, 22 byte di key data, frame 153 byte
+	[81.252] SWEET TX: frame 2, 153 byte, slot 1, head 16 tail 8, meta 0x1
+
+La testa del `tcl_data0` avanza di otto parole per volta e **la coda la
+segue**: l'hardware legge i nostri descrittori. Il riciclo dei buffer gira
+(`rx_refill hp 8 tp 8`). Il kernel è vivo dieci secondi dopo.
+
+Ma l'access point ritrasmette il messaggio 1 quattro volte (replay 01..04) e
+non arriva **nessun completamento**: `tx_comp0` a zero, `tcl_status` a zero,
+`wbm_rel` a zero, mentre `tcl_data0` è a 32/32. Un frame consumato e mai
+completato è andato a un mac che non ascolta.
+
+## 1307 — mac e pdev, quattro tentativi
+
+ath11k mette sempre mac zero nel descrittore, perché con `single_pdev_only`
+ha un pdev solo e il modo hardware predefinito del firmware copre entrambe le
+bande. Noi non siamo in quella posizione: su questo chip il modo predefinito
+è solo 5 GHz, abbiamo chiesto DBS per avere i 2,4 GHz, e in DBS il nostro
+vdev sta sulla phy 1, che è il pdev 2.
+
+Quindi mac e pdev del descrittore sono le due cose che più probabilmente
+sbagliamo, e l'access point ci dà quattro tentativi prima di buttarci fuori:
+una combinazione per ritrasmissione, `sweettclsweep=0` per fermare il giro e
+`sweettcllmac`/`sweettclpdev` per fissarli.

@@ -1,0 +1,132 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 7d14dfb..f8b1287 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3411,10 +3411,10 @@ static uint64_t g_rxbuf_pa;
+  */
+ #define DP_TX_BUFS      8u
+ #define DP_TX_BUFSZ     512u
+-static struct dp_ring g_tcl, g_txcomp;
++static struct dp_ring g_tcl, g_txcomp, g_tclstat;
+ static vm_offset_t g_txbuf_va;
+ static uint64_t g_txbuf_pa;
+-static uint32_t g_tx_next, g_tx_hp, g_tx_comp_tp, g_tx_shown;
++static uint32_t g_tx_next, g_tx_hp, g_tx_comp_tp, g_tclstat_tp, g_tx_shown;
+ 
+ static struct lmac_ring {
+ 	const char *name;
+@@ -3591,8 +3591,28 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 		return -1;
+ 	}
+ 
+-	uint32_t pdev = 0;
++	/*
++	 * Which mac, and which pdev.
++	 *
++	 * k152 put four descriptors in the ring and the hardware took all four — head and tail both at
++	 * thirty-two — and not one completion came back in tx_comp0, nor anything in tcl_status or
++	 * wbm_rel. A frame that is consumed and never completed has gone to a mac that is not listening.
++	 *
++	 * ath11k always says mac zero here, because with single_pdev_only it has one pdev and the
++	 * firmware's own default hardware mode covers both bands. We are not in that position: the
++	 * default mode on this chip is 5 GHz only, we asked for DBS to get 2.4 GHz at all, and in DBS
++	 * our vdev lives on phy one, which is pdev two. So the mac and the pdev the descriptor names
++	 * are exactly the two things most likely to be wrong, and the access point gives us four tries
++	 * at the handshake before it throws us out: one combination per retransmission.
++	 */
++	uint32_t pdev = 0, lmac = 0, sweep = 1;
++	(void)PE_parse_boot_argn("sweettclsweep", &sweep, sizeof(sweep));
+ 	(void)PE_parse_boot_argn("sweettclpdev", &pdev, sizeof(pdev));
++	(void)PE_parse_boot_argn("sweettcllmac", &lmac, sizeof(lmac));
++	if (sweep) {
++		lmac = g_tx_next & 1u;
++		pdev = (g_tx_next >> 1) & 1u;
++	}
+ 	uint32_t desc_id = (0u & 3u) | ((slot & 0x1ffffu) << 2);        /* mac 0, msdu = the slot, pool 0 */
+ 	uint32_t meta = 1u | (0u << 2) | ((pdev & 3u) << 10);           /* type 1, vdev 0 */
+ 	volatile uint32_t *d = (volatile uint32_t *)(g_tcl.va + hp * 4u);
+@@ -3601,7 +3621,7 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 	d[2] = (uint32_t)((bp >> 32) & 0xffu) | (3u << 8) | (desc_id << 11);
+ 	d[3] = (1u << 2) | (2u << 14) | (meta << 16);
+ 	d[4] = len & 0xffffu;
+-	d[5] = (1u << 21);
++	d[5] = (1u << 21) | ((lmac & 3u) << 26);
+ 	d[6] = 0;
+ 	d[7] = 0;
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+@@ -3612,37 +3632,49 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 	g_tx_hp = hp;
+ 	win_wr(g_tcl.r2 + 0, hp);
+ 	g_tx_next++;
+-	printf("SWEET TX: frame %u, %u bytes, slot %u, head %u tail %u, meta %#x\n",
+-	    g_tx_next, len, slot, hp, tp, meta);
++	printf("SWEET TX: frame %u, %u bytes, slot %u, head %u tail %u, meta %#x, mac %u\n",
++	    g_tx_next, len, slot, hp, tp, meta, lmac);
+ 	return 0;
+ }
+ 
+ /* what the completion ring says about the frames we sent */
+ static void
+-dp_tx_poll(void)
++dp_tx_dest(struct dp_ring *r, uint32_t *tp, const char *what)
+ {
+-	if (!g_txcomp.va) {
++	if (!r->va) {
+ 		return;
+ 	}
+-	uint32_t words = g_txcomp.esz * g_txcomp.entries;
+-	uint32_t hp = *(volatile uint32_t *)(g_rdp_va + g_txcomp.id * 4u);
++	uint32_t words = r->esz * r->entries;
++	uint32_t hp = *(volatile uint32_t *)(g_rdp_va + r->id * 4u);
+ 	if (hp >= words) {
+ 		return;
+ 	}
+-	uint32_t guard = g_txcomp.entries + 1u;
+-	while (g_tx_comp_tp != hp && guard--) {
+-		volatile uint32_t *e = (volatile uint32_t *)(g_txcomp.va + g_tx_comp_tp * 4u);
+-		if (g_tx_shown < 8u) {
++	uint32_t guard = r->entries + 1u;
++	while (*tp != hp && guard--) {
++		volatile uint32_t *e = (volatile uint32_t *)(r->va + *tp * 4u);
++		if (g_tx_shown < 16u) {
+ 			g_tx_shown++;
+-			printf("SWEET TX: completion +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+-			    g_tx_comp_tp, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++			printf("SWEET TX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			    what, *tp, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+ 		}
+-		g_tx_comp_tp += g_txcomp.esz;
+-		if (g_tx_comp_tp >= words) {
+-			g_tx_comp_tp = 0;
++		*tp += r->esz;
++		if (*tp >= words) {
++			*tp = 0;
+ 		}
+ 	}
+-	win_wr(g_txcomp.r2 + 4, g_tx_comp_tp);
++	win_wr(r->r2 + 4, *tp);
++}
++
++/*
++ * Everything the transmit side can say back: the completion ring the descriptor's return-buffer
++ * manager points at, the TCL's own status ring, and the release ring. In k152 all three stayed at
++ * zero while the TCL happily ate four descriptors, so from now on all three are read.
++ */
++static void
++dp_tx_poll(void)
++{
++	dp_tx_dest(&g_txcomp, &g_tx_comp_tp, "completion");
++	dp_tx_dest(&g_tclstat, &g_tclstat_tp, "tcl status");
+ }
+ 
+ /*
+@@ -4064,6 +4096,9 @@ wifi_dp(void)
+ 		if (r[i].id == 106) {
+ 			g_txcomp = r[i];                         /* and read what came of it */
+ 		}
++		if (r[i].id == 25) {
++			g_tclstat = r[i];                        /* and what the TCL thought of it */
++		}
+ 		if (r[i].id == 8) {
+ 			/* ath11k_hal_reo_init_cmd_ring: every entry carries its command number */
+ 			for (uint32_t k = 0; k < r[i].entries; k++) {
