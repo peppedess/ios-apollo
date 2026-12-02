@@ -1,0 +1,83 @@
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index eff4b60..a9186d3 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -51,10 +51,17 @@ sta_power(__unused bool on)
+ 	return 0;                               /* the radio is up from boot and stays up */
+ }
+ 
++/*
++ * wifid's order of business is power, then scan, then look at what was heard, then join. None of it
++ * can be refused without wifid giving up on the interface, and none of it needs to reach the radio:
++ * the scan already happened at boot and its results are what sta_heard serves. So these say yes and
++ * report what the radio did, rather than driving it. Running a scan on demand — which means a second
++ * one while joined, on the home channel, without losing the link — is the next piece of real work.
++ */
+ static int
+ sta_scan(__unused const struct redwood_sta_scan *what)
+ {
+-	return ENOTSUP;                         /* the scan happened at boot; its results are below */
++	return 0;                               /* already done; sta_heard has the results */
+ }
+ 
+ static void
+@@ -67,9 +74,19 @@ sta_heard(void (*each)(const struct redwood_sta_bss *bss, void *context), void *
+ }
+ 
+ static int
+-sta_join(__unused const struct redwood_sta_join *what)
++sta_join(const struct redwood_sta_join *what)
+ {
+-	return ENOTSUP;                         /* the network is the one the boot-arg named */
++	struct redwood_sta_bss joined;
++	if (!apollo_wifi_joined() || !apollo_wifi_link_bss(&joined)) {
++		return ENETDOWN;
++	}
++	/* the one network this build knows how to be on: say yes to it and no to anything else */
++	if (what->ssid_length == joined.ssid_length &&
++	    memcmp(what->ssid, joined.ssid, joined.ssid_length) == 0) {
++		return 0;
++	}
++	printf("apollo wifi: asked to join another network; this build is on one already\n");
++	return ENOTSUP;
+ }
+ 
+ static int
+@@ -149,9 +166,10 @@ sta_rx(const uint8_t *frame, size_t length)
+  *
+  * With `wireless` set, iOS treats en0 as a radio and waits for wifid to say it is associated before
+  * configd will configure it; k161 showed wifid interrogating the interface busily and nothing moving.
+- * Without it, en0 is an Ethernet cable as far as the system is concerned and DHCP starts at once,
+- * which is the shortest road to the network actually working. sweeten0wifi=1 puts the radio back for
+- * the day the Apple80211 answers are good enough to satisfy wifid.
++ * Without it, en0 is an Ethernet cable as far as the system is concerned. k162 tried that: the link
++ * came up, an ARP arrived and went up to the stack, and iOS sent nothing back — on a phone, en0 is
++ * the Wi-Fi interface and there is no network service waiting for an Ethernet one. So the radio it
++ * is, and wifid has to be answered properly. sweeten0wifi=0 goes back to the cable.
+  */
+ static struct redwood_net_link sta_link = {
+ 	.name = "qca6390",
+@@ -168,7 +186,7 @@ static struct redwood_net_link sta_link = {
+ static void
+ sta_bring_up(__unused void *arg, __unused wait_result_t wr)
+ {
+-	uint32_t wifi = 0;
++	uint32_t wifi = 1;
+ 	(void)PE_parse_boot_argn("sweeten0wifi", &wifi, sizeof(wifi));
+ 	sta_link.wireless = wifi != 0;
+ 	apollo_wifi_address(sta_link.address);
+@@ -177,6 +195,14 @@ sta_bring_up(__unused void *arg, __unused wait_result_t wr)
+ 	if (redwood_net_attach(&sta_link)) {
+ 		redwood_sta_attach(&sta_ops);
+ 		redwood_net_link_state(true);
++		/*
++		 * And tell whoever is listening that there is a network, which for wifid is the
++		 * difference between an interface and an interface worth configuring. Nothing posts
++		 * this for us: the usual path is a join that someone asked for, and ours happened
++		 * before anyone was there to ask.
++		 */
++		redwood_apple80211_event(REDWOOD_STA_POWER, 1);
++		redwood_apple80211_event(REDWOOD_STA_LINK, 1);
+ 		printf("apollo wifi: en0 and the station are up for iOS\n");
+ 	} else {
+ 		printf("apollo wifi: en0 would not attach\n");
