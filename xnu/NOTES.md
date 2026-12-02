@@ -461,3 +461,35 @@ header status): il frame viene dopo tutto quello, a un offset che cambia da
 chip a chip. Invece di calcolarlo, si cerca l'ethertype **0x888e** — che è
 come si annuncia il primo messaggio del four-way — e si stampa quello che
 c'è intorno.
+
+## k148 — il primo messaggio del four-way, in chiaro
+
+Quattro descrittori su `reo_dst1`, uno al secondo (80.288, 81.308, 82.316,
+83.322): è l'access point che ritrasmette il messaggio 1. Dentro il buffer,
+all'offset 294:
+
+	08 02 3a 01                          frame control: dati, from DS
+	34 1c f0 ce 0f da                    addr1 = noi
+	10 13 31 a1 4f bf                    addr2 = l'access point
+	10 13 31 a1 4f bf                    addr3
+	40 10                                sequenza
+	aa aa 03 00 00 00 88 8e              LLC/SNAP + ethertype EAPOL
+	02 03 00 5f                          EAPOL v2, tipo Key, 95 byte
+	02                                   descrittore RSN
+	00 8a                                key info: pairwise + ack = messaggio 1
+	00 10                                lunghezza chiave 16
+	00 00 00 00 00 00 00 01              replay counter
+	aa 18 34 08 b6 a6 a1 71 ...          ANonce (32 byte)
+
+Abbiamo quindi tutto per calcolare la PTK: PMK (già calcolata dalla
+passphrase), i due indirizzi, l'ANonce, e un SNonce che generiamo noi.
+
+**Quel che manca è la trasmissione dati.** Il messaggio 2 è un frame dati e
+va messo nell'anello TCL — il percorso che non abbiamo ancora costruito. Gli
+anelli ci sono (`tcl_data0` id 16, `tcl_status`, `tx_comp0`, `wbm_rel`), tutti
+a zero: serve il descrittore `TCL_DATA_CMD`, il campanello, e la lettura dei
+completamenti.
+
+Nota pratica: in questa prova ci siamo associati a TISCALI-A14FBF, non
+all'hotspot di prova, quindi la PMK calcolata è con la password sbagliata per
+quella rete. Per chiudere davvero l'handshake serve la rete giusta.
