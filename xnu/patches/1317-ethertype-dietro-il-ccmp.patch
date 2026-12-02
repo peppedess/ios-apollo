@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 39e4c78..3f44c1d 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4199,17 +4199,34 @@ dp_rx_poll(void)
+ 					 */
+ 					uint32_t h = 264u;
+ 					const volatile uint8_t *q = b + h;
+-					uint32_t et = ((uint32_t)q[30] << 8) | q[31];
++					/*
++					 * A protected frame carries eight bytes of CCMP header between the
++					 * 802.11 header and the SNAP — the packet number and the key id — and
++					 * the hardware leaves it in place even after it has decrypted the
++					 * payload. So the ethertype is at 30 in the clear and at 38 behind the
++					 * protected bit.
++					 */
++					uint32_t ccmp = (q[1] & 0x40u) ? 8u : 0u;
++					const volatile uint8_t *pay = q + 24u + ccmp;
++					uint32_t et = ((uint32_t)pay[6] << 8) | pay[7];
+ 					printf("SWEET RX:   buf %u: fc %02x%02x %02x:%02x:%02x:%02x:%02x:%02x -> "
+ 					    "%02x:%02x:%02x:%02x:%02x:%02x type %04x\n", cookie, q[0], q[1],
+ 					    q[10], q[11], q[12], q[13], q[14], q[15],
+ 					    q[4], q[5], q[6], q[7], q[8], q[9], et);
+-					if (et == 0x0800u && q[32 + 9] == 17u) {
+-						uint32_t ih = (q[32] & 0xfu) * 4u;
+-						uint32_t sp = ((uint32_t)q[32 + ih] << 8) | q[32 + ih + 1];
+-						uint32_t dp = ((uint32_t)q[32 + ih + 2] << 8) | q[32 + ih + 3];
+-						printf("SWEET RX:   UDP %u -> %u%s\n", sp, dp,
+-						    (dp == 68u || sp == 67u) ? "  *** DHCP ANSWER ***" : "");
++					if (et == 0x0800u && pay[8 + 9] == 17u) {
++						const volatile uint8_t *ip = pay + 8;
++						uint32_t ih = (ip[0] & 0xfu) * 4u;
++						uint32_t sp = ((uint32_t)ip[ih] << 8) | ip[ih + 1];
++						uint32_t dp = ((uint32_t)ip[ih + 2] << 8) | ip[ih + 3];
++						printf("SWEET RX:   IPv4 %u.%u.%u.%u -> %u.%u.%u.%u, UDP %u -> %u%s\n",
++						    ip[12], ip[13], ip[14], ip[15], ip[16], ip[17], ip[18], ip[19],
++						    sp, dp, (dp == 68u) ? "  *** DHCP ANSWER ***" : "");
++						if (dp == 68u) {
++							const volatile uint8_t *bp = ip + ih + 8;
++							printf("SWEET DHCP: offered %u.%u.%u.%u by %u.%u.%u.%u\n",
++							    bp[16], bp[17], bp[18], bp[19],
++							    bp[20], bp[21], bp[22], bp[23]);
++						}
+ 					}
+ 					uint32_t from = at ? (at > 32u ? at - 32u : 0u) : h;
+ 					if (at) {

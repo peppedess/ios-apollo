@@ -721,3 +721,62 @@ arrivato *prima* del `peer assoc` e del `vdev up`.
 
 Resta da fare: installare la PTK con `WMI_VDEV_INSTALL_KEY`, autorizzare il
 peer, e vedere se l'access point ci tiene associati.
+
+## k160 — IL COLLEGAMENTO FUNZIONA
+
+L'access point ci ha dato un indirizzo. Dal buffer 1057, in chiaro, decifrato
+dall'hardware con la PTK che abbiamo calcolato noi:
+
+	08 4a 2c 00                      dati, dal DS, ritrasmesso, protetto
+	34 1c f0 ce 0f da                a noi
+	10 13 31 a1 4f bf                dall'access point
+	10 13 31 a1 4f be                per conto del router
+	50 ba                            sequenza
+	01 00 00 20 00 00 00 00          intestazione CCMP
+	aa aa 03 00 00 00 08 00          SNAP, IPv4
+	45 00 01 48 ... 40 11 f2 41      IPv4, 328 byte, UDP
+	c0 a8 01 01 -> c0 a8 01 fd       da 192.168.1.1 a 192.168.1.253
+	00 43 00 44                      porta 67 -> 68: DHCP dal server al client
+	02 01 06 00                      bootp: una RISPOSTA
+	... c0 a8 01 fd                  yiaddr: **192.168.1.253**
+	... 34 1c f0 ce 0f da            chaddr: il nostro indirizzo
+
+Il percorso completo: il nostro discover esce dall'anello TCL, l'access point
+lo conferma, il router risponde, l'hardware decifra con la chiave pairwise e
+la trama arriva nel nostro buffer. **La radio funziona come stazione WPA2.**
+
+### Come ci siamo arrivati, in tre errori
+
+**1315 — il vdev prima dell'indirizzo.** `wmi_peer_set_param_cmd` è
+`tlv_header, vdev_id, peer_macaddr, param_id, param_value`. Io avevo messo
+l'indirizzo per primo, quindi il firmware leggeva come numero di vdev i primi
+quattro byte del BSSID, `0xa1311310`, e assertiva. Il disassemblato di
+`0x1008758` lo diceva senza ambiguità: un accessore che pretende un indice
+non maggiore di diciassette e minore del contatore configurato. Il comando
+install key accanto ha la stessa forma ed era scritto giusto — ecco perché
+era l'unico dei due a sopravvivere.
+
+**1313 — come l'abbiamo isolato.** Tre cose succedevano nella stessa finestra
+di 165 ms: l'install key, l'autorizzazione del peer, e la prima trama cifrata
+che l'access point manda appena la chiave è dentro. `sweetpost` le separa:
+con 1 (solo chiave) il firmware è rimasto vivo, e il colpevole era scoperto.
+
+**1317 — l'ethertype otto byte più in là.** Una trama protetta porta
+l'intestazione CCMP fra l'header 802.11 e lo SNAP, e l'hardware la lascia al
+suo posto anche dopo aver decifrato. Leggevo l'ethertype a +30 e trovavo
+zero; sta a +38.
+
+### Il giro di prova, oggi
+
+Build 20 s (non 70: quello che misuravo erano le mie attese), guardiano che
+la lancia staccata, `bf-run.bat` che sonda invece di contare, e
+`sweetpciedelay` da 20 a 4 secondi. Nel kernel il lavoro Wi-Fi comincia a
+14 s invece di 37 e l'handshake arriva a 57 invece di 80.
+
+### Da qui
+
+Il prossimo pezzo è `en0`: l'interfaccia di rete in XNU, così il DHCP lo fa
+iOS e non il driver a mano. `HANDOFF.md` descrive la strada già percorsa sul
+Pixel 4 — patch `0900-en0-Apple80211-for-wifid` da ios-topaz, `ifnet`,
+`IO80211Controller` — con la differenza che lì la radio sta in userland
+dietro `/dev/wlan` e qui sta nel kernel.
