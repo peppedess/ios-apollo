@@ -1,0 +1,33 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 077156d..05d4e84 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4316,13 +4316,27 @@ wpa_eapol_rx(const volatile uint8_t *p, uint32_t len)
+ 		wpa_ptk();
+ 		wpa_send((ki & 7u) | 0x0008u | 0x0100u, 1, 1);          /* message two */
+ 	} else if (mic && ack) {
+-		/* message three carries the group key, wrapped; keep it for after the pairwise one is in */
++		/*
++		 * Message three carries the group key, wrapped; keep it for after the pairwise one is in.
++		 *
++		 * The length is in the last two bytes before the key data, and again — less directly — in
++		 * the 802.1X length field, which counts the ninety-five bytes of fixed body plus the key
++		 * data. k169 read nothing at all from the first, so take the second when they disagree and
++		 * print both, because one of the two is lying.
++		 */
+ 		uint32_t kdl = ((uint32_t)k[93] << 8) | k[94];
++		uint32_t blen = ((uint32_t)p[2] << 8) | p[3];
++		printf("SWEET WPA: message three: body %u, key data %u, room %u\n", blen, kdl, len);
++		if ((!kdl || kdl > sizeof(g_msg3_kd)) && blen > 95u && blen - 95u <= sizeof(g_msg3_kd)) {
++			kdl = blen - 95u;
++		}
+ 		if (kdl && kdl <= sizeof(g_msg3_kd) && 95u + kdl <= len) {
+ 			for (uint32_t i = 0; i < kdl; i++) {
+ 				g_msg3_kd[i] = k[95 + i];
+ 			}
+ 			g_msg3_kdlen = kdl;
++			printf("SWEET WPA: kept %u bytes of key data: %02x %02x %02x %02x\n", kdl,
++			    g_msg3_kd[0], g_msg3_kd[1], g_msg3_kd[2], g_msg3_kd[3]);
+ 		}
+ 		if (!g_ptk_ready) {
+ 			printf("SWEET WPA: message three before we had a key\n");
