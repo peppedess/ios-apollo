@@ -1,0 +1,25 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 54513bc..8542461 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2561,8 +2561,19 @@ wifi_scan(void)
+ 	if (join && g_nnets) {
+ 		wifi_join();
+ 	}
++	/*
++	 * Twenty seconds at the end, but only when we are reading the firmware's own log: it ships that
++	 * only once its ring fills, so the wait exists to give it time to overflow. When we are not
++	 * reading it there is nothing left to wait for, and twenty seconds a cycle at ten cycles a night
++	 * is three minutes of watching the phone do nothing. sweettail overrides it either way.
++	 */
++	uint32_t fwlog = 0, tail = 0;
++	(void)PE_parse_boot_argn("sweetfwlog", &fwlog, sizeof(fwlog));
++	if (!PE_parse_boot_argn("sweettail", &tail, sizeof(tail))) {
++		tail = fwlog ? 20000u : 2000u;
++	}
+ 	volatile int never = 0;
+-	(void)wifi_wait(&never, 20000, "after scan, waiting for the firmware to flush its log");
++	(void)wifi_wait(&never, (int)tail, "at the end of the Wi-Fi work");
+ }
+ 
+ /*
