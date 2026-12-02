@@ -423,8 +423,17 @@ Fatto:
   anello si riempie. Senza quello, due secondi. Il lavoro chiude a ~72 s e
   `flamereboot` puo' scendere a 85.
 
-Da fare:
+Da fare, nell'ordine:
 
+- **la firma delle commit** (deciso il 2 dicembre, da fare per prima cosa):
+  oggi l'autore di ogni commit e' `Claude <noreply@anthropic.com>`, e la
+  pagina dei contributors del repo dice `claude 465` contro `peppedess 2`.
+  Il lavoro e' di Giuseppe: le decisioni, l'hardware, le notti. Va messo
+  `user.name`/`user.email` nella configurazione locale dei due alberi
+  (`ios-apollo` e la copia di `xnu`) perche' l'autore sia lui, tenendo
+  `Co-Authored-By: Claude ...` come coautore, che e' la convenzione e c'e'
+  gia' in fondo a ogni messaggio. La storia passata si lascia com'e':
+  riscrivere 928 commit non vale il disturbo.
 - **la build veloce**: il make vero dura 8 secondi, gli altri sessanta sono
   clone del repo e 462 patch applicate ogni volta per cambiare un file.
   `apollo-wsl.sh` sincronizza gia' solo i file cambiati nell'albero di
