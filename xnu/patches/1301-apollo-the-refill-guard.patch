@@ -1,0 +1,19 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 7b32995..124bd1f 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3416,7 +3416,13 @@ static void
+ dp_refill(void)
+ {
+ 	struct lmac_ring *rf = &g_lmac[0];
+-	if (!g_lmac_ready || !g_rxbuf_va || g_rx_next >= LMAC_RX_POOL) {
++	/*
++	 * The pool is known by its physical address and nothing else: 1299 stopped mapping it, because
++	 * one large ml_io_map is what killed k144 and k64 before it. This guard still asked for the
++	 * virtual address, so from that patch onwards it returned on the first line every time and k146
++	 * sat at head 960, tail 960, with "posted" printed exactly never.
++	 */
++	if (!g_lmac_ready || !g_rxbuf_pa || g_rx_next >= LMAC_RX_POOL) {
+ 		return;
+ 	}
+ 	uint32_t words = rf->entries * rf->esz;
