@@ -1,0 +1,67 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index f8b1287..d19df59 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -1591,6 +1591,9 @@ htc_send(struct ce_src *c, uint32_t eid, const uint8_t *payload, uint32_t len)
+ 	ce_send(c, f, 8 + len);
+ }
+ 
++/* the peer id the firmware hands back in the HTT peer map, for a descriptor that names it */
++static uint32_t g_peer_id;
++
+ static void
+ htc_rx(uint32_t pipe, const uint8_t *p, uint32_t n)
+ {
+@@ -1642,6 +1645,16 @@ htc_rx(uint32_t pipe, const uint8_t *p, uint32_t n)
+ 		if ((m0 != 0x1d011u && !(m0 == 0x7001u && mgmtrx > 20u)) || evlog_on) {
+ 			printf("SWEET WMI: ep %u event %#x tag %#x len %u (%u bytes)\n", eid, m0, tag, tlen, n);
+ 		}
++		/*
++		 * HTT_T2H_MSG_TYPE_PEER_MAP, which is message type 3 on the HTT endpoint: the message type in
++		 * the low byte, the vdev above it, and the peer id in the top half. ath11k keeps it to know
++		 * which peer the firmware gave us; we want it because a transmit descriptor can name the peer
++		 * outright instead of leaving the firmware to find it by address.
++		 */
++		if (eid == g_htc.htt_eid && (m0 & 0xffu) == 3u && n >= 16) {
++			g_peer_id = (m0 >> 16) & 0xffffu;
++			printf("SWEET HTT: peer map: vdev %u, peer id %u\n", (m0 >> 8) & 0xffu, g_peer_id);
++		}
+ 		/*
+ 		 * And show what is in the ones we have no name for. With explicit channels the scan starts and
+ 		 * completes — the regulatory domain really was the reason it was refused — but it completes in
+@@ -3605,16 +3618,31 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 	 * are exactly the two things most likely to be wrong, and the access point gives us four tries
+ 	 * at the handshake before it throws us out: one combination per retransmission.
+ 	 */
+-	uint32_t pdev = 0, lmac = 0, sweep = 1;
++	uint32_t pdev = 0, lmac = 0, peerid = 0, sweep = 1;
+ 	(void)PE_parse_boot_argn("sweettclsweep", &sweep, sizeof(sweep));
+ 	(void)PE_parse_boot_argn("sweettclpdev", &pdev, sizeof(pdev));
+ 	(void)PE_parse_boot_argn("sweettcllmac", &lmac, sizeof(lmac));
++	(void)PE_parse_boot_argn("sweettclpeer", &peerid, sizeof(peerid));
+ 	if (sweep) {
+-		lmac = g_tx_next & 1u;
+-		pdev = (g_tx_next >> 1) & 1u;
++		/*
++		 * k153 tried all four of mac and pdev zero and one, and not one completion came back. So the
++		 * next four tries go after the other half of the question: who the frame is for.
++		 *
++		 * The metadata can name the peer outright — type bit zero, peer id at bits 2..15 — instead of
++		 * naming the vdev and leaving the firmware to find the peer by the frame's addresses. The
++		 * firmware already told us the peer id in the HTT peer map. If the address search is what
++		 * fails, this goes round it; and if it is not, the two remaining pdev values are worth a try,
++		 * because in DBS our vdev lives on pdev two and nothing in the descriptor has said so yet.
++		 */
++		switch (g_tx_next & 3u) {
++		case 0: peerid = g_peer_id; lmac = 0; break;
++		case 1: peerid = g_peer_id; lmac = 1; break;
++		case 2: pdev = 2; lmac = 1; break;
++		default: pdev = 2; lmac = 0; break;
++		}
+ 	}
+ 	uint32_t desc_id = (0u & 3u) | ((slot & 0x1ffffu) << 2);        /* mac 0, msdu = the slot, pool 0 */
+-	uint32_t meta = 1u | (0u << 2) | ((pdev & 3u) << 10);           /* type 1, vdev 0 */
++	uint32_t meta = peerid ? ((peerid & 0x3fffu) << 2) : (1u | ((pdev & 3u) << 10));
+ 	volatile uint32_t *d = (volatile uint32_t *)(g_tcl.va + hp * 4u);
+ 	d[0] = (324u << 1) | (28u << 10);
+ 	d[1] = (uint32_t)bp;
