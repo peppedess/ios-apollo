@@ -1,0 +1,130 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 7459b9e..7d14dfb 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -32,18 +32,13 @@
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /*
+- * The two that go together.
+- *
+- * ml_io_map takes its address range from io_submap with KMA_PERMANENT — thirty-two megabytes that the
+- * SWEET drivers map once and never give back, as io_map.c says in so many words. ml_io_unmap frees from
+- * kernel_map. They are not a pair: handing one's address to the other panics, which is what took the
+- * kernel down in k149b and k150 about a second and a half after the vdev came up, the moment the first
+- * data frame arrived and the reader tried to tidy up after itself.
+- *
+- * ml_io_map_unmappable is the one that allocates from kernel_map, and ml_io_unmap is its opposite.
++ * And the one that takes its range from kernel_map rather than from io_submap, which is where the
++ * thirty-two megabytes live that the SWEET drivers map once and never give back (io_map.c says so in
++ * as many words). sweet_gpu.c maps the GPU's register windows with it; the receive buffers go the same
++ * way. Giving an ml_io_map address to ml_io_unmap panics — wrong map, and a permanent allocation — and
++ * that is what took the kernel down in k149b and k150 as soon as the first data frame arrived.
+  */
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+-extern void ml_io_unmap(vm_offset_t, vm_size_t);
+ #ifndef VM_WIMG_IO
+ #define VM_WIMG_IO      0x7
+ #endif
+@@ -3487,7 +3482,8 @@ dp_refill(void)
+ 	 * virtual address, so from that patch onwards it returned on the first line every time and k146
+ 	 * sat at head 960, tail 960, with "posted" printed exactly never.
+ 	 */
+-	if (!g_lmac_ready || !g_rxbuf_pa || g_rx_next >= LMAC_RX_POOL) {
++	/* the pool being spent is no longer a reason to stop: 1304 gave the buffers a way back */
++	if (!g_lmac_ready || !g_rxbuf_pa || (!g_rx_free_n && g_rx_next >= LMAC_RX_POOL)) {
+ 		return;
+ 	}
+ 	uint32_t words = rf->entries * rf->esz;
+@@ -3795,6 +3791,39 @@ wpa_eapol_rx(const volatile uint8_t *p, uint32_t len)
+ 	}
+ }
+ 
++/*
++ * Where a received buffer can be read, through windows mapped once and kept.
++ *
++ * This is gpu_io in sweet_gpu.c, which has been doing the same thing for the GPU's register blocks since
++ * 0994: two-megabyte windows, mapped with ml_io_map_unmappable, never given back. Mapping and unmapping
++ * per frame was the wrong idea twice over — ml_io_map and ml_io_unmap are not a pair (1305), and nothing
++ * else in this tree unmaps at all, so ml_io_unmap is a path no one has ever walked. Three windows cover
++ * the four-megabyte pool whatever it is aligned to, and a buffer two kilobytes from a two-kilobyte
++ * boundary never straddles one.
++ */
++#define RX_WINS         4u
++#define RX_WIN_SIZE     0x200000ull
++static vm_offset_t g_rxwin[RX_WINS];
++static uint64_t g_rxwin_pa[RX_WINS];
++
++static vm_offset_t
++rx_win(uint64_t pa)
++{
++	uint64_t win = pa & ~(RX_WIN_SIZE - 1ull);
++	for (uint32_t i = 0; i < RX_WINS; i++) {
++		if (g_rxwin[i] && g_rxwin_pa[i] == win) {
++			return g_rxwin[i] + (vm_offset_t)(pa - win);
++		}
++		if (!g_rxwin[i]) {
++			g_rxwin[i] = ml_io_map_unmappable((vm_offset_t)win, (vm_size_t)RX_WIN_SIZE, VM_WIMG_IO);
++			g_rxwin_pa[i] = win;
++			printf("SWEET RX: window %u at 0x%llx -> %#lx\n", i, win, (unsigned long)g_rxwin[i]);
++			return g_rxwin[i] ? g_rxwin[i] + (vm_offset_t)(pa - win) : 0;
++		}
++	}
++	return 0;
++}
++
+ static void
+ dp_rx_poll(void)
+ {
+@@ -3825,29 +3854,10 @@ dp_rx_poll(void)
+ 					printf("SWEET RX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+ 					    r->name, g_reo_tp[i], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+ 				}
+-				/*
+-				 * Map the frame's page, not the frame.
+-				 *
+-				 * ml_io_unmap ends in kmem_free, which wants the address and the size it
+-				 * was given to be whole pages; io_map hands back the start of its
+-				 * allocation plus whatever the physical address was off a page boundary.
+-				 * The buffers are two kilobytes apart, so every other one sits at the
+-				 * middle of a page, and freeing that address is how 1303 took the kernel
+-				 * down somewhere after the vdev came up — intermittently, because it only
+-				 * happens once a frame actually arrives.
+-				 *
+-				 * So round down to the page, map the whole page, and read at the offset.
+-				 * Two kilobytes from a two-kilobyte boundary never crosses the page.
+-				 */
+ 				uint32_t cookie = (e[1] >> 11) & 0x1fffffu;
+-				vm_offset_t bv = 0, bmap = 0;
++				vm_offset_t bv = 0;
+ 				if (g_rxbuf_pa && cookie < LMAC_RX_POOL) {
+-					uint64_t ba = g_rxbuf_pa + (uint64_t)cookie * LMAC_RX_BUFSZ;
+-					uint64_t pg = ba & ~0xfffull;
+-					bmap = ml_io_map_unmappable((vm_offset_t)pg, 0x1000, VM_WIMG_IO);
+-					if (bmap) {
+-						bv = bmap + (vm_offset_t)(ba - pg);
+-					}
++					bv = rx_win(g_rxbuf_pa + (uint64_t)cookie * LMAC_RX_BUFSZ);
+ 				}
+ 				if (bv) {
+ 					/*
+@@ -3884,10 +3894,17 @@ dp_rx_poll(void)
+ 					 * The ethertype ends the SNAP header, so the key frame itself begins two
+ 					 * bytes further on. Answer it before the buffer goes away.
+ 					 */
+-					if (at && at + 2u + 99u <= LMAC_RX_BUFSZ && !g_hs_done) {
++					/*
++					 * And only if what sits in front of the ethertype really is a data frame
++					 * with a SNAP header. Two bytes can turn up anywhere in two kilobytes of
++					 * receive descriptor, and following a chance match into the handshake
++					 * would have us computing a key from noise.
++					 */
++					if (at >= 30u && at + 2u + 99u <= LMAC_RX_BUFSZ && !g_hs_done &&
++					    (b[at - 30u] & 0x0cu) == 0x08u && b[at - 6u] == 0xaau &&
++					    b[at - 5u] == 0xaau && b[at - 4u] == 0x03u) {
+ 						wpa_eapol_rx(b + at + 2u, LMAC_RX_BUFSZ - at - 2u);
+ 					}
+-					ml_io_unmap(bmap, 0x1000);
+ 				}
+ 				/* and the buffer goes back to be posted again */
+ 				if (cookie < LMAC_RX_POOL && g_rx_free_n < LMAC_RX_FREE) {

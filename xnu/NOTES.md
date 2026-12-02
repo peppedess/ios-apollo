@@ -611,3 +611,26 @@ alloca da `kernel_map` con `KMA_DATA`; il suo opposto è `ml_io_unmap`.
 Perché intermittente: il panic scatta solo quando arriva davvero un frame
 dati, e in k149 (primo giro della stessa immagine) in quella finestra non ne
 arrivò nessuno — il log non ha una sola riga `SWEET RX`.
+
+## 1306 — le finestre, mappate una volta
+
+La 1305 ha accoppiato le funzioni giuste e k151 è morto allo stesso punto. La
+ragione è più semplice di quanto cercassi: **in quest'albero `ml_io_unmap` non
+la chiama nessuno.** `video_console.c` e `sweet_gpu.c` usano
+`ml_io_map_unmappable` e non smontano mai; `io_map.c` dice in testa che i
+driver SWEET «mappano con ml_io_map() e non smontano mai». Smontare è un
+sentiero mai percorso, e percorrerlo cento volte al secondo lo si paga.
+
+Quindi si fa come `gpu_io`: finestre da due megabyte mappate alla prima
+richiesta e tenute. Tre coprono la riserva da quattro megabyte qualunque sia
+il suo allineamento, e un buffer a due kilobyte da un confine di due kilobyte
+non ne attraversa mai una. Zero lavoro di VM per frame.
+
+**Il controllo sull'ethertype.** `88 8e` può capitare per caso in due
+kilobyte di descrittore di ricezione, e seguire una coincidenza dentro
+l'handshake significa calcolare una chiave dal rumore. Ora si guarda anche che
+trenta byte prima ci sia un frame dati e sei byte prima l'inizio di uno SNAP.
+
+**Il riciclo acceso.** La 1304 ha dato ai buffer la strada del ritorno e ha
+lasciato in piedi la guardia in testa a `dp_refill` che tornava subito quando
+la riserva era spesa: il riciclo non è mai girato.
