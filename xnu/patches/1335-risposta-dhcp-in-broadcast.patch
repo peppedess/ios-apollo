@@ -1,0 +1,148 @@
+diff --git a/bsd/dev/redwood_net.c b/bsd/dev/redwood_net.c
+index d8dbfb1..e58daf6 100644
+--- a/bsd/dev/redwood_net.c
++++ b/bsd/dev/redwood_net.c
+@@ -54,8 +54,12 @@ static struct {
+ #define NAMES_MAX       3000
+ static uint32_t net_trace, net_names;
+ 
+-/* Boot-arg sweetdhcpbcast=0 leaves iOS's DHCP requests alone (dhcp_ask_for_broadcast, below). */
+-static uint32_t dhcp_broadcast = 1;
++/*
++ * Boot-arg sweetdhcpbcast: bit 1 sets the broadcast flag on iOS's DHCP requests on the way out, bit 2
++ * turns an answer addressed to the offered address into a broadcast on the way in. 2 by default --
++ * the way in alone, which does not depend on the router honouring anything.
++ */
++static uint32_t dhcp_broadcast = 2;
+ 
+ static void
+ trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
+@@ -202,9 +206,29 @@ trace_packet(mbuf_t packet, size_t length)
+  * flag goes in on the way out, two bytes before the frame leaves.
+  *
+  * The flag sits in the BOOTP message, so the IP header's checksum is untouched. The UDP checksum
+- * would no longer match, and rather than recompute it over three hundred bytes it goes to zero,
+- * which for IPv4 means "not computed" and is what most clients send in the first place.
++ * does change, and it is put right the way RFC 1624 puts a checksum right when one word of what it
++ * covers has moved: HC' = ~(~HC + ~m + m'), no second pass over the three hundred bytes. k175 set
++ * the checksum to zero instead -- legal for IPv4, "not computed" -- and the router answered nothing
++ * at all, eight requests in a hundred and seventy seconds, where before it had answered every one
++ * within fifteen milliseconds. Whether it was the checksum or the flag, k176 says.
++ *
++ * Which is why the way in has a second road of its own (dhcp_make_reply_broadcast, below): if the
++ * router keeps answering to the offered address, that answer is turned into the broadcast it would
++ * have been, and the flag above stops mattering.
+  */
++static uint16_t
++cksum_replace(uint16_t hc, uint16_t m, uint16_t mp)
++{
++	uint32_t s = (uint16_t)~hc;
++
++	s += (uint16_t)~m;
++	s += mp;
++	while (s >> 16) {
++		s = (s & 0xffffu) + (s >> 16);
++	}
++	return (uint16_t)~s;
++}
++
+ static void
+ dhcp_ask_for_broadcast(mbuf_t packet, size_t length)
+ {
+@@ -227,14 +251,74 @@ dhcp_ask_for_broadcast(mbuf_t packet, size_t length)
+ 		return;                                 /* it asked already */
+ 	}
+ 	f[off + 8 + 10] |= 0x80u;                       /* flags: broadcast */
+-	f[off + 6] = 0;                                 /* and the UDP checksum is no longer computed */
++	/* and the UDP checksum follows that one word; zero stays zero, which means "not computed" */
++	if ((f[off + 6] | f[off + 7]) != 0) {
++		uint16_t ck = cksum_replace((uint16_t)(f[off + 6] << 8 | f[off + 7]), 0x0000u, 0x8000u);
++		f[off + 6] = (uint8_t)(ck >> 8);
++		f[off + 7] = (uint8_t)ck;
++	}
++	if (mbuf_copyback(packet, 0, sizeof(f), f, MBUF_DONTWAIT) == 0) {
++		static uint32_t said;
++		if (said < 8u) {
++			said++;
++			printf("net: DHCP out: the answer is asked for in broadcast (xid %02x%02x%02x%02x, "
++			    "UDP checksum %02x%02x)\n", f[off + 8 + 4], f[off + 8 + 5], f[off + 8 + 6],
++			    f[off + 8 + 7], f[off + 6], f[off + 7]);
++		}
++	}
++}
++
++/*
++ * And the same thing from the other end: an answer addressed to the address being offered, turned
++ * into the broadcast that a client without an address can actually receive.
++ *
++ * This is what a DHCP relay does, and it costs nothing here because the frame is already in our
++ * hands. The link-layer destination goes to everybody, so ether_demux marks the packet a broadcast;
++ * the IP destination goes to 255.255.255.255, which ip_input accepts on an interface that has no
++ * address of its own; the IP header's checksum is put right for the two words that moved; and the
++ * UDP checksum goes to zero, which our own udp_input reads as "not computed" and skips.
++ *
++ * It does not touch an answer that is already a broadcast, so if the router honours the flag that
++ * dhcp_ask_for_broadcast sets, this never runs.
++ */
++static void
++dhcp_make_reply_broadcast(mbuf_t packet, size_t length)
++{
++	uint8_t f[96];
++	uint32_t ihl, off;
++	uint16_t ck;
++
++	if (length < sizeof(f) || mbuf_copydata(packet, 0, sizeof(f), f) != 0) {
++		return;
++	}
++	if ((f[12] << 8 | f[13]) != ETHERTYPE_IP || (f[14] >> 4) != 4 || f[14 + 9] != IPPROTO_UDP) {
++		return;
++	}
++	ihl = 4u * (f[14] & 0xfu);
++	off = ETHER_HDR_LEN + ihl;
++	if (off + 8u + 12u > sizeof(f) || (f[off] << 8 | f[off + 1]) != 67u ||
++	    (f[off + 2] << 8 | f[off + 3]) != 68u || f[off + 8] != 2u) {
++		return;
++	}
++	if (f[14 + 16] == 0xff && f[14 + 17] == 0xff && f[14 + 18] == 0xff && f[14 + 19] == 0xff) {
++		return;                                 /* already everybody's */
++	}
++	ck = (uint16_t)(f[14 + 10] << 8 | f[14 + 11]);
++	ck = cksum_replace(ck, (uint16_t)(f[14 + 16] << 8 | f[14 + 17]), 0xffffu);
++	ck = cksum_replace(ck, (uint16_t)(f[14 + 18] << 8 | f[14 + 19]), 0xffffu);
++	f[14 + 10] = (uint8_t)(ck >> 8);
++	f[14 + 11] = (uint8_t)ck;
++	memset(f + 14 + 16, 0xff, 4);                   /* to 255.255.255.255 */
++	memset(f, 0xff, 6);                             /* and to everybody on the link */
++	f[off + 6] = 0;                                 /* the UDP checksum: not computed */
+ 	f[off + 7] = 0;
+ 	if (mbuf_copyback(packet, 0, sizeof(f), f, MBUF_DONTWAIT) == 0) {
+ 		static uint32_t said;
+ 		if (said < 8u) {
+ 			said++;
+-			printf("net: DHCP out: the answer is asked for in broadcast (xid %02x%02x%02x%02x)\n",
+-			    f[off + 8 + 4], f[off + 8 + 5], f[off + 8 + 6], f[off + 8 + 7]);
++			printf("net: DHCP in: the answer is made a broadcast (xid %02x%02x%02x%02x, "
++			    "was for %u.%u.%u.%u)\n", f[off + 8 + 4], f[off + 8 + 5], f[off + 8 + 6],
++			    f[off + 8 + 7], f[off + 8 + 16], f[off + 8 + 17], f[off + 8 + 18], f[off + 8 + 19]);
+ 		}
+ 	}
+ }
+@@ -251,7 +335,7 @@ net_output(ifnet_t ifp, mbuf_t packet)
+ 	if (length <= REDWOOD_NET_FRAME_MAX && net_link_up) {
+ 		uint8_t start[96];
+ 
+-		if (dhcp_broadcast) {
++		if ((dhcp_broadcast & 1u) != 0) {
+ 			dhcp_ask_for_broadcast(packet, length);
+ 		}
+ 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
+@@ -296,6 +380,9 @@ redwood_net_input(const uint8_t *frame, size_t length)
+ 		net_count.dropped_in++;
+ 		return;
+ 	}
++	if ((dhcp_broadcast & 2u) != 0) {
++		dhcp_make_reply_broadcast(packet, length);
++	}
+ 	/* as every Ethernet driver hands a frame up: the header noted and stepped over */
+ 	header = mbuf_data(packet);
+ 	mbuf_pkthdr_setrcvif(packet, net_ifp);
