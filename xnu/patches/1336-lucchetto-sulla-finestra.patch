@@ -1,0 +1,143 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 3bfdd38..a8a63f0 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -19,6 +19,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/thread.h>
++#include <kern/locks.h>
+ #include <kern/sched_prim.h>
+ #include <kern/clock.h>
+ #include <machine/machine_routines.h>
+@@ -445,15 +446,44 @@ smmu_wlan_identity(void)
+  * EE PBL; Linux does all this before it. Registers past 0x80000 go through the window register 0x310c
+  * (enable bit 30 | offset[24:19]), then BAR + 0x80000 + offset[18:0].
+  */
++/*
++ * Under a lock, because the window is one register and there are threads.
++ *
++ * Everything above 0x80000 is reached by writing which 512 KB window the aperture shows into 0x310c
++ * and then touching BAR + 0x80000 + the offset inside it. Two of those in flight at once interleave:
++ * one thread sets the window, another sets it to somewhere else, and the first thread's access lands
++ * wherever the second one pointed. For a read that returns a wrong number; for a write it puts a
++ * number in a register nobody meant to touch.
++ *
++ * Which is what has been stalling the transmit ring since k165 gave the receive side a thread of its
++ * own. Up to then the register path had one caller at a time; now the doorbell at the end of
++ * wifi_data_tx runs on whichever thread handed en0 a frame, while dp_rx_poll reads head pointers and
++ * writes tail pointers on the receive thread, and the two race. The head we write grows, the lost
++ * doorbell never tells the hardware, and the tail stops: k176 had eleven frames out and thirty
++ * written into descriptors the hardware never looked at again. Intermittently, because it takes the
++ * two threads landing inside the same three instructions -- k173 stopped at seventeen frames, k175 at
++ * fourteen, k176 at eleven, and k174 ran its whole hundred and seventy seconds without stopping.
++ *
++ * A spin lock rather than a mutex: what it covers is three register accesses, and some of the callers
++ * have no business sleeping.
++ */
++static LCK_GRP_DECLARE(win_lck_grp, "apollo-pcie-window");
++static LCK_SPIN_DECLARE(win_lock, &win_lck_grp);
++
+ static uint32_t
+ win_rd(uint32_t off)
+ {
++	uint32_t v;
++
+ 	if (off < 0x80000u) {
+ 		return rd(g_bar, off);
+ 	}
++	lck_spin_lock(&win_lock);
+ 	wr(g_bar, 0x310c, 0x40000000u | ((off >> 19) & 0x3fu));
+ 	(void)rd(g_bar, 0x310c);
+-	return rd(g_bar, 0x80000u + (off & 0x7ffffu));
++	v = rd(g_bar, 0x80000u + (off & 0x7ffffu));
++	lck_spin_unlock(&win_lock);
++	return v;
+ }
+ 
+ static void
+@@ -463,9 +493,11 @@ win_wr(uint32_t off, uint32_t v)
+ 		wr(g_bar, off, v);
+ 		return;
+ 	}
++	lck_spin_lock(&win_lock);
+ 	wr(g_bar, 0x310c, 0x40000000u | ((off >> 19) & 0x3fu));
+ 	(void)rd(g_bar, 0x310c);
+ 	wr(g_bar, 0x80000u + (off & 0x7ffffu), v);
++	lck_spin_unlock(&win_lock);
+ }
+ 
+ static void
+@@ -2152,7 +2184,7 @@ static uint32_t g_rx_frames;            /* how many have been taken out of the r
+ static int wifi_data_tx(const uint8_t *f, uint32_t len);
+ static void wifi_install_key(const uint8_t *mac, const uint8_t *key, uint32_t klen, uint32_t idx,
+     uint32_t group);
+-#define DP_TX_BUFS      8u
++#define DP_TX_BUFS      32u
+ #define DP_TX_BUFSZ     2048u           /* a full Ethernet frame plus its 802.11 clothes */
+ static uint32_t g_rx_shown;            /* how many received frames have been printed */
+ static void wifi_htt_rings(void);
+@@ -3862,6 +3894,7 @@ static uint64_t g_rxbuf_pa;
+  * is already mapped, so nothing new has to be mapped at the wrong moment the way k64 and k146 managed.
+  */
+ static struct dp_ring g_tcl, g_txcomp, g_tclstat;
++static LCK_MTX_DECLARE(tx_lock, &win_lck_grp);
+ static vm_offset_t g_txbuf_va;
+ static uint64_t g_txbuf_pa;
+ static uint32_t g_tx_next, g_tx_hp, g_tx_comp_tp, g_tclstat_tp, g_tx_shown;
+@@ -4025,6 +4058,12 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 		printf("SWEET TX: frame of %u bytes is too long\n", len);
+ 		return -1;
+ 	}
++	/*
++	 * And one sender at a time. net_output holds a lock of its own for en0's frames, but the driver
++	 * sends on its own thread too, and what is shared here is the head pointer and the slot the
++	 * frame is copied into.
++	 */
++	lck_mtx_lock(&tx_lock);
+ 	uint32_t slot = g_tx_next % DP_TX_BUFS;
+ 	vm_offset_t bv = g_txbuf_va + slot * DP_TX_BUFSZ;
+ 	uint64_t bp = g_txbuf_pa + slot * DP_TX_BUFSZ;
+@@ -4037,6 +4076,7 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 	uint32_t tp = *(volatile uint32_t *)(g_rdp_va + g_tcl.id * 4u);
+ 	uint32_t room = (tp > hp) ? (tp - hp) : (words - hp + tp);
+ 	if (room <= g_tcl.esz) {
++		lck_mtx_unlock(&tx_lock);
+ 		printf("SWEET TX: ring full, head %u tail %u\n", hp, tp);
+ 		return -1;
+ 	}
+@@ -4086,7 +4126,12 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 		default: pdev = 2; lmac = 0; break;
+ 		}
+ 	}
+-	uint32_t desc_id = (0u & 3u) | ((slot & 0x1ffffu) << 2);        /* mac 0, msdu = the slot, pool 0 */
++	/*
++	 * The cookie comes back in the completion, so it names the frame and not the slot it was copied
++	 * into: with eight slots it repeated every eight frames, and a firmware that keeps an eye on
++	 * what is already outstanding has no way to tell one from another.
++	 */
++	uint32_t desc_id = (0u & 3u) | ((g_tx_next & 0x1ffffu) << 2);   /* mac 0, msdu = the frame, pool 0 */
+ 	uint32_t meta = peerid ? ((peerid & 0x3fffu) << 2) : (1u | ((pdev & 3u) << 10));
+ 	volatile uint32_t *d = (volatile uint32_t *)(g_tcl.va + hp * 4u);
+ 	d[0] = (324u << 1) | (28u << 10);
+@@ -4105,8 +4150,10 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 	g_tx_hp = hp;
+ 	win_wr(g_tcl.r2 + 0, hp);
+ 	g_tx_next++;
++	uint32_t n = g_tx_next;
++	lck_mtx_unlock(&tx_lock);
+ 	printf("SWEET TX: frame %u, %u bytes, slot %u, head %u tail %u, meta %#x, mac %u\n",
+-	    g_tx_next, len, slot, hp, tp, meta, lmac);
++	    n, len, slot, hp, tp, meta, lmac);
+ 	return 0;
+ }
+ 
+@@ -4125,7 +4172,7 @@ dp_tx_dest(struct dp_ring *r, uint32_t *tp, const char *what)
+ 	uint32_t guard = r->entries + 1u;
+ 	while (*tp != hp && guard--) {
+ 		volatile uint32_t *e = (volatile uint32_t *)(r->va + *tp * 4u);
+-		if (g_tx_shown < 16u) {
++		if (g_tx_shown < 96u) {
+ 			g_tx_shown++;
+ 			printf("SWEET TX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+ 			    what, *tp, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
