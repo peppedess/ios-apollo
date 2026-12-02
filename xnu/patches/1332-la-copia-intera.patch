@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 866e46a..bcceb11 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4527,10 +4527,44 @@ dp_rx_poll(void)
+ 							apollo_wifi_rx_hook(eth, l3 + 14u);
+ 						}
+ 					}
+-					if (at >= 30u && at + 2u + 99u <= LMAC_RX_BUFSZ && !g_hs_done &&
+-					    (b[at - 30u] & 0x0cu) == 0x08u && b[at - 6u] == 0xaau &&
+-					    b[at - 5u] == 0xaau && b[at - 4u] == 0x03u) {
+-						wpa_eapol_rx(b + at + 2u, LMAC_RX_BUFSZ - at - 2u);
++					/*
++					 * And the one that is whole.
++					 *
++					 * k171 found the same frame twice in one buffer: a first copy cut at a
++					 * hundred and twenty bytes, its MIC stopping after seven, and a second
++					 * complete one starting right after it. Taking the first occurrence of
++					 * the ethertype meant reading a key data length out of the middle of
++					 * somebody's MIC — 55824 bytes, which is how the group key was lost.
++					 *
++					 * The frame says its own size twice, so they can be checked against each
++					 * other: the 802.1X length counts ninety-five bytes of fixed body plus
++					 * the key data, and the key data length sits at the end of that body.
++					 * A copy where the two disagree is a copy that was cut. So walk the
++					 * ethertypes and take the first one that agrees with itself.
++					 */
++					for (uint32_t c = at; c != 0u && !g_hs_done; ) {
++						const volatile uint8_t *pp = b + c + 2u;
++						uint32_t bl = ((uint32_t)pp[2] << 8) | pp[3];
++						uint32_t kl = ((uint32_t)pp[97] << 8) | pp[98];
++						if (c >= 30u && c + 2u + 4u + bl <= LMAC_RX_BUFSZ &&
++						    (b[c - 30u] & 0x0cu) == 0x08u && b[c - 6u] == 0xaau &&
++						    b[c - 5u] == 0xaau && b[c - 4u] == 0x03u &&
++						    bl >= 95u && bl - 95u == kl) {
++							wpa_eapol_rx(pp, LMAC_RX_BUFSZ - c - 2u);
++							break;
++						}
++						uint32_t next = 0;
++						for (uint32_t o = c + 2u; o + 1u < LMAC_RX_BUFSZ; o++) {
++							if (b[o] == 0x88u && b[o + 1] == 0x8eu) {
++								next = o;
++								break;
++							}
++						}
++						if (!next) {
++							printf("SWEET WPA: no whole EAPOL frame in buffer %u\n", cookie);
++							break;
++						}
++						c = next;
+ 					}
+ 				}
+ 				/* and the buffer goes back to be posted again */
