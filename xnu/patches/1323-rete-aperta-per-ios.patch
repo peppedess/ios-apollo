@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 9732c2c..f6da1dc 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3140,7 +3140,18 @@ apollo_wifi_heard(unsigned index, struct redwood_sta_bss *bss)
+ 	bss->frequency = (uint16_t)(2407u + 5u * g_net_chan[index]);
+ 	bss->rssi = g_net_rssi[index];
+ 	bss->beacon_interval = 100;
+-	if (g_net_rsn_len[index] && g_net_rsn_len[index] <= sizeof(bss->elements)) {
++	/*
++	 * The RSN element, or not.
++	 *
++	 * k163 had wifid fully engaged — it read the SSID, the BSSID, the channel, the state, the
++	 * current network, and went on polling them — and iOS still sent not one frame. A WPA2 network
++	 * that wifid did not join itself, and whose passphrase is in no keychain, is one it will not
++	 * hand to configd. The radio is encrypted either way; what iOS is told about it is a separate
++	 * question, and told that the network is open it has nothing left to ask for.
++	 */
++	uint32_t open = 1;
++	(void)PE_parse_boot_argn("sweeten0open", &open, sizeof(open));
++	if (!open && g_net_rsn_len[index] && g_net_rsn_len[index] <= sizeof(bss->elements)) {
+ 		memcpy(bss->elements, g_net_rsn[index], g_net_rsn_len[index]);
+ 		bss->elements_length = g_net_rsn_len[index];
+ 	}
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index 0f7ad6a..1a680ed 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -486,7 +486,14 @@ get(struct apple80211req *request)
+ 		struct {
+ 			uint32_t version, lower, upper, extended;
+ 		} answer = { .version = 1, .lower = 1, .upper = 8 };
++		uint32_t as_open = 0;
+ 
++		/* sweeten0open: say the network is open, so that wifid does not look for a passphrase
++		 * it has never been given. The radio's own protection is unaffected. */
++		(void)PE_parse_boot_argn("sweeten0open", &as_open, sizeof(as_open));
++		if (as_open) {
++			answer.upper = 0;
++		}
+ 		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+ 		break;
+ 	}
