@@ -1,0 +1,132 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 7a16485..06d08bb 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2134,6 +2134,9 @@ wifi_pmk(const char *ssid)
+ 	    ssid, g_pmk[0], g_pmk[1], g_pmk[2], g_pmk[3], g_pmk[4], g_pmk[5], g_pmk[6], g_pmk[7], t1 - t0);
+ }
+ static void dp_census(const char *when);
++/* the transmit ring lives further down, with the rest of the data path */
++static int wifi_data_tx(const uint8_t *f, uint32_t len);
++static uint32_t g_rx_shown;            /* how many received frames have been printed */
+ static void wifi_htt_rings(void);
+ static void wifi_scan(void);
+ 
+@@ -3084,6 +3087,86 @@ wifi_mgmt_hdr(uint8_t *f, uint32_t subtype, const uint8_t *bssid)
+ 	return 24;
+ }
+ 
++/*
++ * One DHCP discover, which is the smallest honest question a station can ask a network.
++ *
++ * k157 showed the firmware surviving the key and dying only on the peer authorisation, so the question
++ * this answers is whether the authorisation is needed at all: if an address comes back without it, the
++ * link works and WMI_PEER_AUTHORIZE can wait for the day we understand why it asserts.
++ *
++ * The frame is native-wifi, as every frame on this path is: a three-address 802.11 header towards the
++ * distribution system, SNAP with ethertype 0x0800, then IPv4 from 0.0.0.0 to the broadcast address, UDP
++ * from port 68 to 67, and the bootp message. The broadcast flag in the bootp header stays clear on
++ * purpose — with it set the server answers by broadcast, which is encrypted with the group key, and the
++ * group key is still sitting unread inside message three. Clear, and most servers answer to our own
++ * address, which the pairwise key can decrypt.
++ */
++static uint16_t
++ip_cksum(const uint8_t *p, uint32_t n)
++{
++	uint32_t s = 0;
++	for (uint32_t i = 0; i + 1 < n; i += 2) {
++		s += ((uint32_t)p[i] << 8) | p[i + 1];
++	}
++	if (n & 1u) {
++		s += (uint32_t)p[n - 1] << 8;
++	}
++	while (s >> 16) {
++		s = (s & 0xffffu) + (s >> 16);
++	}
++	return (uint16_t)(~s & 0xffffu);
++}
++
++static void
++wifi_dhcp_discover(void)
++{
++	uint8_t f[400];
++	memset(f, 0, sizeof(f));
++	f[0] = 0x08;                                                    /* data, to the distribution system */
++	f[1] = 0x01;
++	memcpy(f + 4, g_bss, 6);                                        /* addr1: the access point */
++	memcpy(f + 10, g_htc.mac, 6);                                   /* addr2: us */
++	memset(f + 16, 0xff, 6);                                        /* addr3: everybody */
++	uint32_t o = 24;
++	static const uint8_t snap[8] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00 };
++	memcpy(f + o, snap, 8);
++	o += 8;
++
++	uint32_t ip = o, udp = o + 20, dh = o + 28;
++	/* the bootp message: operation, hardware type and length, then our address and the magic cookie */
++	f[dh + 0] = 1;                                                  /* a request */
++	f[dh + 1] = 1;                                                  /* ethernet */
++	f[dh + 2] = 6;
++	uint64_t x = mach_absolute_time();
++	f[dh + 4] = (uint8_t)(x >> 24); f[dh + 5] = (uint8_t)(x >> 16);
++	f[dh + 6] = (uint8_t)(x >> 8);  f[dh + 7] = (uint8_t)x;         /* transaction id */
++	memcpy(f + dh + 28, g_htc.mac, 6);                              /* chaddr */
++	f[dh + 236] = 0x63; f[dh + 237] = 0x82; f[dh + 238] = 0x53; f[dh + 239] = 0x63;
++	uint32_t op = dh + 240;
++	f[op++] = 53; f[op++] = 1; f[op++] = 1;                         /* message type: discover */
++	f[op++] = 55; f[op++] = 3; f[op++] = 1; f[op++] = 3; f[op++] = 6;/* mask, router, name servers */
++	f[op++] = 255;                                                  /* and that is all */
++	uint32_t dhlen = op - dh;
++
++	f[udp + 0] = 0; f[udp + 1] = 68;                                /* from the client port */
++	f[udp + 2] = 0; f[udp + 3] = 67;                                /* to the server port */
++	uint32_t ulen = 8u + dhlen;
++	f[udp + 4] = (uint8_t)(ulen >> 8); f[udp + 5] = (uint8_t)ulen;  /* checksum stays zero: allowed */
++
++	uint32_t tlen = 20u + ulen;
++	f[ip + 0] = 0x45;
++	f[ip + 2] = (uint8_t)(tlen >> 8); f[ip + 3] = (uint8_t)tlen;
++	f[ip + 8] = 64;                                                 /* time to live */
++	f[ip + 9] = 17;                                                 /* UDP */
++	memset(f + ip + 16, 0xff, 4);                                   /* to 255.255.255.255 */
++	uint16_t ck = ip_cksum(f + ip, 20);
++	f[ip + 10] = (uint8_t)(ck >> 8); f[ip + 11] = (uint8_t)ck;
++
++	uint32_t total = ip + tlen;
++	printf("SWEET DHCP: discover, %u bytes on the air\n", total);
++	(void)wifi_data_tx(f, total);
++}
++
+ /*
+  * The traffic key, handed to the firmware.
+  *
+@@ -3392,7 +3475,20 @@ wifi_join(void)
+ 	if (g_hs_done && post >= 2u) {
+ 		wifi_peer_authorize(g_bss);
+ 	}
+-	(void)wifi_wait(&settled, 8000, "with the key in");
++	/*
++	 * And then something real. The dump budget goes back to zero first, so whatever comes back gets
++	 * printed: until now the twelve frames it allows were all spent during the handshake.
++	 */
++	uint32_t dhcp = 1;
++	(void)PE_parse_boot_argn("sweetdhcp", &dhcp, sizeof(dhcp));
++	if (g_hs_done && dhcp) {
++		g_rx_shown = 0;
++		for (uint32_t i = 0; i < 3u; i++) {
++			wifi_dhcp_discover();
++			(void)wifi_wait(&settled, 2500, "for an answer to the discover");
++		}
++	}
++	(void)wifi_wait(&settled, 4000, "with the key in");
+ 	dp_census("key+8s");
+ 	printf("SWEET WIFI: the firmware is %s, handshake %s, key %s\n",
+ 	    g_sysfail ? "DEAD" : "alive", g_hs_done ? "answered" : "NOT answered",
+@@ -3513,7 +3609,7 @@ dp_ring_init(struct dp_ring *r)
+  * whether the access point is talking to us at all, and to recognise an EAPOL key frame when it does.
+  */
+ static struct dp_ring g_reo_dst[4];
+-static uint32_t g_reo_dst_n, g_reo_tp[4], g_rx_shown, g_rx_next, g_rx_posted;
++static uint32_t g_reo_dst_n, g_reo_tp[4], g_rx_next, g_rx_posted;
+ static uint32_t g_rx_free[LMAC_RX_FREE], g_rx_free_n, g_rx_reused;
+ static struct dp_ring g_allrings[16];
+ static uint32_t g_allrings_n;
