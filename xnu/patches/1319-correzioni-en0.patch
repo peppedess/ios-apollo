@@ -1,0 +1,49 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 5f63812..9732c2c 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2147,6 +2147,8 @@ wifi_pmk(const char *ssid)
+ static void dp_census(const char *when);
+ /* the transmit ring lives further down, with the rest of the data path */
+ static int wifi_data_tx(const uint8_t *f, uint32_t len);
++#define DP_TX_BUFS      8u
++#define DP_TX_BUFSZ     2048u           /* a full Ethernet frame plus its 802.11 clothes */
+ static uint32_t g_rx_shown;            /* how many received frames have been printed */
+ static void wifi_htt_rings(void);
+ static void wifi_scan(void);
+@@ -3732,8 +3734,6 @@ static uint64_t g_rxbuf_pa;
+  * Eight buffers of half a kilobyte each are plenty for a handshake — they live inside the ring block, which
+  * is already mapped, so nothing new has to be mapped at the wrong moment the way k64 and k146 managed.
+  */
+-#define DP_TX_BUFS      8u
+-#define DP_TX_BUFSZ     2048u           /* a full Ethernet frame plus its 802.11 clothes */
+ static struct dp_ring g_tcl, g_txcomp, g_tclstat;
+ static vm_offset_t g_txbuf_va;
+ static uint64_t g_txbuf_pa;
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index 89b24fa..5d18de5 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -17,16 +17,15 @@
+  * are, so that a frame crosses this file as the Ethernet frame it will be.
+  */
+ 
+-#include <sys/param.h>
+-#include <sys/systm.h>
+-#include <sys/kernel.h>
+-#include <sys/malloc.h>
+-#include <sys/kpi_mbuf.h>
+ #include <kern/thread.h>
+-#include <string.h>
+-
++#include <libkern/libkern.h>
++#include <pexpert/pexpert.h>
++#include <sys/errno.h>
+ #include <sys/redwood_net.h>
+ #include <sys/redwood_sta.h>
++#include <sys/systm.h>
++
++extern kern_return_t thread_terminate(thread_t thread);
+ 
+ #ifdef ARM64_BOARD_CONFIG_SWEET
+ 
