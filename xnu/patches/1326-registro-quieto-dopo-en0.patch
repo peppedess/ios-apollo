@@ -1,0 +1,34 @@
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index d3aed33..b8acc88 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -215,6 +215,19 @@ sta_bring_up(__unused void *arg, __unused wait_result_t wr)
+ 	memcpy(sta_ops.address, sta_link.address, 6);
+ 	apollo_wifi_rx_hook = sta_rx;
+ 	if (redwood_net_attach(&sta_link)) {
++		/*
++		 * And only now the stand-in that configd's interface namer waits for.
++		 *
++		 * MiniIONetworkStack.cpp says what it is for: until the namer has opened that service it
++		 * does not write *QUIET* into configd's store, and SCNetworkInterfaceCopyAll() — with it
++		 * everyone who asks for the list of interfaces — waits for that word. k166 had configd
++		 * open it at thirteen seconds and en0 arrive at fifty-eight, so the list of interfaces
++		 * was taken before ours existed: wifid found en0 by its own road, talked to it, joined
++		 * the network and spun for ever, while configd had never heard of the interface and so
++		 * never configured it. Started here, the namer cannot ask before there is something to
++		 * find. The five minutes it allows itself are long enough.
++		 */
++		MiniIONetworkStackStart();
+ 		redwood_sta_attach(&sta_ops);
+ 		/*
+ 		 * And tell whoever is listening that there is a network, which for wifid is the
+@@ -250,8 +263,7 @@ void apollo_sta_init(void);
+ void
+ apollo_sta_init(void)
+ {
+-	MiniIONetworkStackStart();                      /* configd waits for it before the registry goes quiet */
+-	apollo_wifi_ready_hook = sta_ready;
++	apollo_wifi_ready_hook = sta_ready;             /* MiniIONetworkStackStart waits for en0, above */
+ }
+ 
+ #else /* !ARM64_BOARD_CONFIG_SWEET */
