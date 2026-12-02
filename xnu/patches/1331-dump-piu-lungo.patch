@@ -1,0 +1,16 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 05d4e84..866e46a 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4477,8 +4477,10 @@ dp_rx_poll(void)
+ 					if (at) {
+ 						printf("SWEET RX:   EAPOL ethertype at +%u of buffer %u\n", at, cookie);
+ 					}
++					/* an EAPOL frame gets a longer look: the key data is two hundred bytes in */
++					uint32_t span = (at ? 256u : 128u);
+ 					if (show) {
+-						for (uint32_t o = from; o < from + 128u && o < LMAC_RX_BUFSZ; o += 16u) {
++						for (uint32_t o = from; o < from + span && o < LMAC_RX_BUFSZ; o += 16u) {
+ 							printf("SWEET RX:   buf %u +%04u: %02x %02x %02x %02x %02x %02x %02x %02x "
+ 							    "%02x %02x %02x %02x %02x %02x %02x %02x\n", cookie, o,
+ 							    b[o + 0], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5],
