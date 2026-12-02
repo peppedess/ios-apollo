@@ -1,0 +1,27 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index dc0d4b3..7a16485 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3375,8 +3375,21 @@ wifi_join(void)
+ 	 */
+ 	(void)wifi_wait(&g_hs_done, 6000, "for the four-way handshake");
+ 	dp_census("handshake");
+-	if (g_hs_done) {
++	/*
++	 * k156 answered the handshake, installed the key, authorised the peer — and the firmware asserted
++	 * 165 ms later ("Asserted in0x1008758s:2162"). Two commands went out in that window and either
++	 * could be the one, so sweetpost picks how far to go: 0 stops after the handshake, 1 installs the
++	 * key and no more, 2 does both. A third possibility is that neither command is at fault and what
++	 * kills it is the first encrypted frame the access point sends once the key is in, which arrives
++	 * in exactly that window too; 1 against 2 separates the authorise from the other two, and 0
++	 * against 1 separates the key from the decryption.
++	 */
++	uint32_t post = 1;
++	(void)PE_parse_boot_argn("sweetpost", &post, sizeof(post));
++	if (g_hs_done && post >= 1u) {
+ 		wifi_install_key(g_bss, g_ptk + 32, 16);
++	}
++	if (g_hs_done && post >= 2u) {
+ 		wifi_peer_authorize(g_bss);
+ 	}
+ 	(void)wifi_wait(&settled, 8000, "with the key in");
