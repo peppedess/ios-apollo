@@ -1,0 +1,13 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 0fa0fbf..a427cfb 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4385,7 +4385,7 @@ dp_rx_poll(void)
+ 					 */
+ 					uint32_t mlen = (*(const volatile uint32_t *)(bv + 96)) & 0x3fffu;
+ 					if (apollo_wifi_rx_hook && et != 0x888eu && mlen > 32u &&
+-					    mlen <= LMAC_RX_BUFSZ - 264u - 8u && (q[1] & 0x0cu) == 0x08u) {
++					    mlen <= LMAC_RX_BUFSZ - 264u - 8u && (q[0] & 0x0cu) == 0x08u) {
+ 						static uint8_t eth[REDWOOD_NET_FRAME_MAX];
+ 						uint32_t l3 = mlen - 24u - 8u;
+ 						if (l3 + 14u <= sizeof(eth)) {
