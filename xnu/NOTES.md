@@ -552,3 +552,37 @@ crittografico, e quando ci sarà un pool vero va rifatto.
 dodici frame da stampare, quindi dal tredicesimo in poi non guardavamo più
 niente. Ora la ricerca è sempre, le stampe restano limitate, e la mappatura
 del buffer viene liberata subito con `ml_io_unmap` invece di accumularsi.
+
+## 1304 — mezza pagina
+
+La 1303 compilava e il primo giro (k149) è arrivato fino in fondo, il secondo
+giro della *stessa* immagine è morto a 78,8 s, nella finestra subito dopo che
+il vdev è salito. Intermittente, e la ragione è esattamente questo:
+
+	ml_io_unmap(addr, sz) -> pmap_remove(...); kmem_free(kernel_map, addr, sz)
+
+`kmem_free` vuole pagine intere. `io_map` restituisce l'inizio della sua
+allocazione **più** lo scostamento del fisico dalla pagina, e i nostri buffer
+sono distanti due kilobyte: uno su due sta a metà pagina. Liberare quell'indirizzo
+con una lunghezza di 2048 è come restituire mezza pagina presa in prestito da
+un'altra parte. Succede solo quando un frame arriva davvero, e in k149 non ne
+arrivò nessuno in quella finestra: da qui l'intermittenza.
+
+La correzione è arrotondare: si mappa la pagina (`ba & ~0xfff`, 0x1000), si
+legge allo scostamento, e si libera la pagina. Due kilobyte da un confine di
+due kilobyte non attraversano mai la pagina, quindi una pagina basta sempre.
+
+**Il riciclo.** La riserva di 2048 buffer era a uso singolo, e in k149 era
+esaurita a 72,6 s — prima che la scansione finisse. Ora ogni buffer letto
+torna in una lista di liberi da cui `dp_refill` pesca prima di prenderne uno
+nuovo. È il ciclo che la 1301 prometteva e non aveva.
+
+**Due guardie.** Un `while (coda != testa)` che avanza di `esz` gira per
+sempre se la testa non è un multiplo di `esz`. Non è ancora capitato, ma
+costa una variabile e un kernel appeso costa tre minuti.
+
+**I beacon.** Con il vdev su, il firmware inoltra ogni beacon della stanza:
+venti al secondo, due righe di log a testa. In k149b hanno riempito il log sei
+secondi dopo che il vdev era salito, cioè esattamente dove comincia la parte
+che ci interessa. Dal ventunesimo in poi l'annuncio non si stampa più; i frame
+si analizzano e le reti si stampano come prima.

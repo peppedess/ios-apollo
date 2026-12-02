@@ -1,0 +1,148 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index f6b011e..adbc93f 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -1615,7 +1615,21 @@ htc_rx(uint32_t pipe, const uint8_t *p, uint32_t n)
+ 			(void)PE_parse_boot_argn("sweetfwlog", &v, sizeof(v));
+ 			evlog_on = v ? 1 : 0;
+ 		}
+-		if (m0 != 0x1d011u || evlog_on) {
++		/*
++		 * And the same for the received management frames. Once the vdev is up the firmware forwards
++		 * every beacon in the room — twenty a second, two lines of log each — and in k149b that filled
++		 * the log six seconds after the vdev came up, which is exactly where the interesting part
++		 * begins. The frames are still parsed and the networks still printed; what goes is the
++		 * announcement of each one, after the first twenty.
++		 */
++		static uint32_t mgmtrx;
++		if (m0 == 0x7001u) {
++			mgmtrx++;
++			if (mgmtrx == 21u) {
++				printf("SWEET WMI: twentieth received management frame; the rest go unannounced\n");
++			}
++		}
++		if ((m0 != 0x1d011u && !(m0 == 0x7001u && mgmtrx > 20u)) || evlog_on) {
+ 			printf("SWEET WMI: ep %u event %#x tag %#x len %u (%u bytes)\n", eid, m0, tag, tlen, n);
+ 		}
+ 		/*
+@@ -3348,6 +3362,7 @@ dp_ring_init(struct dp_ring *r)
+ #define LMAC_RX_BUFS    480u            /* posted at once; the ring holds 512 entries */
+ #define LMAC_RX_POOL    2048u           /* and this many exist to post over time */
+ #define LMAC_RX_BUFSZ   2048u
++#define LMAC_RX_FREE    256u            /* buffers read out and waiting to be posted again */
+ 
+ /*
+  * Read the receive rings.
+@@ -3370,6 +3385,7 @@ dp_ring_init(struct dp_ring *r)
+  */
+ static struct dp_ring g_reo_dst[4];
+ static uint32_t g_reo_dst_n, g_reo_tp[4], g_rx_shown, g_rx_next, g_rx_posted;
++static uint32_t g_rx_free[LMAC_RX_FREE], g_rx_free_n, g_rx_reused;
+ static struct dp_ring g_allrings[16];
+ static uint32_t g_allrings_n;
+ static vm_offset_t g_rxbuf_va;
+@@ -3478,17 +3494,29 @@ dp_refill(void)
+ 	}
+ 	room -= rf->esz;                                                /* keep one entry between them */
+ 	uint32_t posted = 0;
+-	while (room > rf->esz && g_rx_next < LMAC_RX_POOL) {
+-		uint64_t b = g_rxbuf_pa + (uint64_t)g_rx_next * LMAC_RX_BUFSZ;
++	while (room > rf->esz && (g_rx_free_n || g_rx_next < LMAC_RX_POOL)) {
++		/*
++		 * A buffer whose frame we have already read goes back before a fresh one does: that is
++		 * what turns the one-shot pool of 1299 into a cycle, and what keeps the radio from going
++		 * deaf once the two thousand and forty-eight are spent — which in k149 happened before
++		 * the scan had even finished.
++		 */
++		uint32_t idx;
++		if (g_rx_free_n) {
++			idx = g_rx_free[--g_rx_free_n];
++			g_rx_reused++;
++		} else {
++			idx = g_rx_next++;
++		}
++		uint64_t b = g_rxbuf_pa + (uint64_t)idx * LMAC_RX_BUFSZ;
+ 		volatile uint32_t *e = (volatile uint32_t *)(rf->va + hp * 4u);
+ 		e[0] = (uint32_t)b;
+-		e[1] = (uint32_t)((b >> 32) & 0xffu) | (3u << 8) | (g_rx_next << 11);
++		e[1] = (uint32_t)((b >> 32) & 0xffu) | (3u << 8) | (idx << 11);
+ 		hp += rf->esz;
+ 		if (hp >= words) {
+ 			hp = 0;
+ 		}
+ 		room -= rf->esz;
+-		g_rx_next++;
+ 		posted++;
+ 	}
+ 	if (posted) {
+@@ -3590,7 +3618,8 @@ dp_tx_poll(void)
+ 	if (hp >= words) {
+ 		return;
+ 	}
+-	while (g_tx_comp_tp != hp) {
++	uint32_t guard = g_txcomp.entries + 1u;
++	while (g_tx_comp_tp != hp && guard--) {
+ 		volatile uint32_t *e = (volatile uint32_t *)(g_txcomp.va + g_tx_comp_tp * 4u);
+ 		if (g_tx_shown < 8u) {
+ 			g_tx_shown++;
+@@ -3770,7 +3799,9 @@ dp_rx_poll(void)
+ 		if (hp >= words) {
+ 			continue;
+ 		}
+-		while (g_reo_tp[i] != hp) {
++		uint32_t guard = r->entries + 1u;        /* a head that is not a multiple of the entry
++		                                          * size would otherwise spin here for ever */
++		while (g_reo_tp[i] != hp && guard--) {
+ 			volatile uint32_t *e = (volatile uint32_t *)(r->va + g_reo_tp[i] * 4u);
+ 			if (e[0] != 0u) {
+ 				int show = g_rx_shown < 12u;
+@@ -3779,11 +3810,29 @@ dp_rx_poll(void)
+ 					printf("SWEET RX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+ 					    r->name, g_reo_tp[i], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+ 				}
++				/*
++				 * Map the frame's page, not the frame.
++				 *
++				 * ml_io_unmap ends in kmem_free, which wants the address and the size it
++				 * was given to be whole pages; io_map hands back the start of its
++				 * allocation plus whatever the physical address was off a page boundary.
++				 * The buffers are two kilobytes apart, so every other one sits at the
++				 * middle of a page, and freeing that address is how 1303 took the kernel
++				 * down somewhere after the vdev came up — intermittently, because it only
++				 * happens once a frame actually arrives.
++				 *
++				 * So round down to the page, map the whole page, and read at the offset.
++				 * Two kilobytes from a two-kilobyte boundary never crosses the page.
++				 */
+ 				uint32_t cookie = (e[1] >> 11) & 0x1fffffu;
+-				vm_offset_t bv = 0;
++				vm_offset_t bv = 0, bmap = 0;
+ 				if (g_rxbuf_pa && cookie < LMAC_RX_POOL) {
+-					bv = ml_io_map((vm_offset_t)(g_rxbuf_pa + cookie * LMAC_RX_BUFSZ),
+-					    LMAC_RX_BUFSZ);
++					uint64_t ba = g_rxbuf_pa + (uint64_t)cookie * LMAC_RX_BUFSZ;
++					uint64_t pg = ba & ~0xfffull;
++					bmap = ml_io_map((vm_offset_t)pg, 0x1000);
++					if (bmap) {
++						bv = bmap + (vm_offset_t)(ba - pg);
++					}
+ 				}
+ 				if (bv) {
+ 					/*
+@@ -3820,10 +3869,14 @@ dp_rx_poll(void)
+ 					 * The ethertype ends the SNAP header, so the key frame itself begins two
+ 					 * bytes further on. Answer it before the buffer goes away.
+ 					 */
+-					if (at && at + 2u + 95u <= LMAC_RX_BUFSZ && !g_hs_done) {
++					if (at && at + 2u + 99u <= LMAC_RX_BUFSZ && !g_hs_done) {
+ 						wpa_eapol_rx(b + at + 2u, LMAC_RX_BUFSZ - at - 2u);
+ 					}
+-					ml_io_unmap(bv, LMAC_RX_BUFSZ);
++					ml_io_unmap(bmap, 0x1000);
++				}
++				/* and the buffer goes back to be posted again */
++				if (cookie < LMAC_RX_POOL && g_rx_free_n < LMAC_RX_FREE) {
++					g_rx_free[g_rx_free_n++] = cookie;
+ 				}
+ 			}
+ 			g_reo_tp[i] += r->esz;
