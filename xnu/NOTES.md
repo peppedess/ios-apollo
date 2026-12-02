@@ -780,3 +780,58 @@ iOS e non il driver a mano. `HANDOFF.md` descrive la strada già percorsa sul
 Pixel 4 — patch `0900-en0-Apple80211-for-wifid` da ios-topaz, `ifnet`,
 `IO80211Controller` — con la differenza che lì la radio sta in userland
 dietro `/dev/wlan` e qui sta nel kernel.
+
+## k161–k164 — en0 c'è, iOS non lo configura
+
+`bsd/dev/apollo_sta.c` (patch 1318) mette l'interfaccia di iOS sopra la radio
+che sta nel kernel. Tutto quel che sta sopra era già scritto per il Pixel 4 e
+non è stato toccato: `redwood_net.c` fa en0 con la KPI delle interfacce e
+parla Ethernet, `redwood_sta.c` è lo strato stazione, `redwood_apple80211.c`
+risponde a wifid. La conversione fra Ethernet e 802.11 sta in `apollo_pcie.c`,
+accanto agli anelli; la lunghezza della trama ricevuta si legge dal
+descrittore, `msdu_start.info1` a +96, bit 13:0.
+
+**Quel che funziona.**
+
+	[58.704] net: en0 attached on qca6390 (a radio), link down
+	[58.704] net: the link (qca6390) is up
+	[58.704] apollo wifi: en0 and the station are up for iOS
+	[61.643] apollo wifi: en0 in, 342 bytes, type 0800
+	[69.398] apollo wifi: en0 in, 42 bytes, type 0806
+	[147.418] net: so far 0 frames sent, 2 received (384 bytes); dropped: 0 out, 0 in
+
+Le trame salgono: un'offerta DHCP e un ARP sono arrivati dalla radio fino allo
+stack di iOS, zero scartate. E wifid è pienamente ingaggiato — legge SSID,
+BSSID, canale, stato (4), rete corrente, capacità della scheda, canali
+supportati, e poi continua a interrogarli:
+
+	apple80211: wifid gets 103 (CURRENT_NETWORK) ... answered   (19 volte)
+	apple80211: wifid gets 19 (POWER) ... answered              (17 volte)
+
+**Quel che non funziona: iOS non trasmette niente.** Zero trame in uscita, mai.
+Non è un problema del percorso dati — quello porta e riceve — ma di chi
+dovrebbe decidere di usarlo.
+
+Tre tentativi, tutti e tre a vuoto:
+
+- **en0 come Ethernet** (1320): iOS non ha un servizio di rete per
+  un'interfaccia cablata su un telefono. Il link sale, un ARP arriva, e
+  configd non parte.
+- **wifid soddisfatto** (1322): la scansione risponde di sì con i risultati
+  del boot, la join accetta la rete su cui già siamo, e all'attacco si
+  annunciano accensione e collegamento. wifid interroga tutto e si acquieta,
+  ma non consegna.
+- **la rete presentata come aperta** (1323, `sweeten0open`): niente elemento
+  RSN nei risultati e AUTH_TYPE senza WPA2, perché una rete protetta la cui
+  passphrase non è in nessun portachiavi wifid non la configura. Non è
+  bastato.
+
+**Dove guardare la prossima volta.** L'ipotesi che resta, e la più promettente,
+è che wifid pubblichi a SystemConfiguration soltanto le associazioni che ha
+chiesto lui. Oggi gliela troviamo già fatta: en0 nasce associato. Invertire il
+flusso — riportare IDLE all'attacco, servire la scansione, e passare a JOINED
+solo quando wifid chiede di unirsi — gli darebbe l'associazione come sua. Il
+guaio è che wifid chiede di unirsi solo a una rete che conosce, e questo
+telefono non ha mai unito nulla dalle Impostazioni: serve il pannello Wi-Fi
+funzionante e un tocco, oppure una voce scritta a mano nelle preferenze di
+wifid.
