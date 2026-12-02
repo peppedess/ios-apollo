@@ -1,0 +1,124 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 8542461..0e512e2 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2119,7 +2119,8 @@ static uint8_t g_anonce[32];            /* the access point's nonce, from messag
+ static uint8_t g_snonce[32];            /* ours, made up on the spot */
+ static uint8_t g_ptk[48];               /* signing key, encryption key, traffic key */
+ static uint8_t g_replay[8];
+-static int g_ptk_ready, g_hs_done;
++static int g_ptk_ready;
++static volatile int g_hs_done;
+ static uint32_t g_hs_try;
+ 
+ static void
+@@ -3083,6 +3084,77 @@ wifi_mgmt_hdr(uint8_t *f, uint32_t subtype, const uint8_t *bssid)
+ 	return 24;
+ }
+ 
++/*
++ * The traffic key, handed to the firmware.
++ *
++ * WMI_VDEV_INSTALL_KEY is 0x5009 in the firmware's own command table, and its one structure is 104 bytes
++ * with the header — which is exactly sizeof(wmi_vdev_install_key_cmd), field for field, so the layout
++ * below is not a guess:
++ *
++ *	vdev, peer address, key index, key flags, cipher, then the receive, global and transmit
++ *	counters, then thirty-two bytes of WAPI counters we have no use for, then the three lengths
++ *	and the group-key fields.
++ *
++ * Then the key itself as an array of bytes. Pairwise, AES-CCM, sixteen bytes: the last third of the
++ * pairwise transient key, the part that is for traffic rather than for signing the handshake.
++ *
++ * Order matters. The key goes in only once message four is out, or the hardware would encrypt message
++ * four itself and the access point — which installs its own key only on receiving it — would throw it away.
++ */
++static void
++wifi_install_key(const uint8_t *mac, const uint8_t *key, uint32_t klen)
++{
++	static uint32_t m[32];
++	uint32_t *w = m;
++	memset(m, 0, sizeof(m));
++	w[0] = 0x5009;                                                  /* WMI_VDEV_INSTALL_KEY_CMDID */
++	w[1] = (0x060u << 16) | 100u;                                   /* 104 bytes with the header */
++	uint32_t *p = &w[2];
++	p[0] = 0;                                                       /* vdev_id */
++	memcpy(&p[1], mac, 4);
++	memcpy(&p[2], mac + 4, 2);
++	p[3] = 0;                                                       /* key_idx */
++	p[4] = 0;                                                       /* WMI_KEY_PAIRWISE */
++	p[5] = 4;                                                       /* WMI_CIPHER_AES_CCM */
++	p[20] = klen;                                                   /* key_len */
++	p[21] = 0;                                                      /* key_txmic_len */
++	p[22] = 0;                                                      /* key_rxmic_len */
++	p[23] = 0;                                                      /* is_group_key_id_valid */
++	p[24] = 0;                                                      /* group_key_id */
++	w[27] = (0x011u << 16) | klen;
++	memcpy(&w[28], key, klen);
++	printf("SWEET WMI: installing the pairwise key, %u bytes, %02x %02x %02x %02x\n",
++	    klen, key[0], key[1], key[2], key[3]);
++	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, sizeof(m));
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 300, "after installing the key");
++}
++
++/*
++ * And the peer let through. WMI_PEER_SET_PARAM is 0x6004 — the table's twenty-four bytes match
++ * wmi_peer_set_param_cmd — with parameter 3, WMI_PEER_AUTHORIZE. Until this, the firmware holds the peer
++ * behind the four-way handshake it was told to expect in the peer assoc (WMI_PEER_NEED_PTK_4_WAY) and no
++ * ordinary traffic passes either way.
++ */
++static void
++wifi_peer_authorize(const uint8_t *mac)
++{
++	static uint32_t m[7];
++	uint32_t *w = m;
++	memset(m, 0, sizeof(m));
++	w[0] = 0x6004;                                                  /* WMI_PEER_SET_PARAM_CMDID */
++	w[1] = (0x064u << 16) | 20u;                                    /* 24 bytes with the header */
++	memcpy(&w[2], mac, 4);
++	memcpy(&w[3], mac + 4, 2);
++	w[4] = 0;                                                       /* vdev_id */
++	w[5] = 3;                                                       /* WMI_PEER_AUTHORIZE */
++	w[6] = 1;
++	printf("SWEET WMI: authorising the peer\n");
++	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, sizeof(m));
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 300, "after authorising the peer");
++}
++
+ static void
+ wifi_join(void)
+ {
+@@ -3295,14 +3367,23 @@ wifi_join(void)
+ 	wifi_vdev_up(g_nets[best], g_htc.assoc_aid);
+ 	dp_census("up+0s");
+ 	volatile int settled = 0;
+-	(void)wifi_wait(&settled, 2000, "with the vdev up");
+-	dp_census("up+2s");
+-	(void)wifi_wait(&settled, 3000, "still with the vdev up");
+-	dp_census("up+5s");
+-	(void)wifi_wait(&settled, 5000, "after the handshake");
+-	dp_census("up+10s");
+-	printf("SWEET WIFI: ten seconds after the vdev came up, the firmware is %s, handshake %s\n",
+-	    g_sysfail ? "DEAD" : "alive", g_hs_done ? "answered" : "not answered");
++	/*
++	 * Wait for the handshake rather than for the clock: wifi_wait returns the moment its flag goes
++	 * non-zero, and g_hs_done is set from the receive poll when message four goes out. That puts the
++	 * key in some tens of milliseconds after it instead of five seconds later, which is the difference
++	 * between what a real supplicant does and what an access point is willing to wait for.
++	 */
++	(void)wifi_wait(&g_hs_done, 6000, "for the four-way handshake");
++	dp_census("handshake");
++	if (g_hs_done) {
++		wifi_install_key(g_bss, g_ptk + 32, 16);
++		wifi_peer_authorize(g_bss);
++	}
++	(void)wifi_wait(&settled, 8000, "with the key in");
++	dp_census("key+8s");
++	printf("SWEET WIFI: the firmware is %s, handshake %s, key %s\n",
++	    g_sysfail ? "DEAD" : "alive", g_hs_done ? "answered" : "NOT answered",
++	    g_hs_done ? "installed" : "not installed");
+ }
+ 
+ /*
