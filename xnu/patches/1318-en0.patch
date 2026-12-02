@@ -1,0 +1,400 @@
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 99404c1..45254c5 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -139,6 +139,7 @@ bsd/dev/redwood_sta.c		standard
+ bsd/dev/redwood_net.c		standard
+ bsd/dev/redwood_apple80211.c	standard
+ bsd/dev/flame_sta.c		standard
++bsd/dev/apollo_sta.c		standard
+ bsd/dev/flame_wlan.c		standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 3f44c1d..5f63812 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -30,6 +30,9 @@
+ #include <mach/mach_time.h>
+ #include <libkern/crypto/sha1.h>
+ 
++#include <sys/redwood_sta.h>
++#include <sys/redwood_net.h>
++
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ /*
+  * And the one that takes its range from kernel_map rather than from io_submap, which is where the
+@@ -47,6 +50,7 @@ extern void IOSleep(unsigned int milliseconds);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
+ void apollo_pcie_init(void);
++extern void apollo_sta_init(void);
+ 
+ #define GCC_PA          0x00100000u
+ #define TLMM_N_PA       0x0f900000u
+@@ -2121,6 +2125,13 @@ static uint8_t g_ptk[48];               /* signing key, encryption key, traffic
+ static uint8_t g_replay[8];
+ static int g_ptk_ready;
+ static volatile int g_hs_done;
++
++/*
++ * And what bsd/dev/apollo_sta.c hangs on, to put en0 on top of this. It takes and gives Ethernet
++ * frames; the 802.11 clothes are put on and taken off here, next to the rings.
++ */
++void (*apollo_wifi_rx_hook)(const uint8_t *frame, size_t length);
++void (*apollo_wifi_ready_hook)(void);
+ static uint32_t g_hs_try;
+ 
+ static void
+@@ -3087,6 +3098,87 @@ wifi_mgmt_hdr(uint8_t *f, uint32_t subtype, const uint8_t *bssid)
+ 	return 24;
+ }
+ 
++/*
++ * ---- what en0 stands on (bsd/dev/apollo_sta.c) ----
++ *
++ * Ethernet one side, 802.11 the other. Going out: a three-address header towards the distribution
++ * system, then SNAP carrying the ethertype the Ethernet frame had, then its payload. Coming in: the
++ * reverse, with the destination taken from addr1 and the source from addr3, which is where they are
++ * in a frame from the distribution system.
++ */
++void apollo_wifi_address(uint8_t address[6]);
++void
++apollo_wifi_address(uint8_t address[6])
++{
++	memcpy(address, g_htc.mac, 6);
++}
++
++bool apollo_wifi_joined(void);
++bool
++apollo_wifi_joined(void)
++{
++	return g_hs_done != 0;
++}
++
++bool apollo_wifi_heard(unsigned index, struct redwood_sta_bss *bss);
++bool
++apollo_wifi_heard(unsigned index, struct redwood_sta_bss *bss)
++{
++	if (index >= g_nnets) {
++		return false;
++	}
++	memset(bss, 0, sizeof(*bss));
++	memcpy(bss->bssid, g_nets[index], 6);
++	uint32_t n = (uint32_t)strlen(g_net_ssid[index]);
++	if (n > sizeof(bss->ssid)) {
++		n = sizeof(bss->ssid);
++	}
++	memcpy(bss->ssid, g_net_ssid[index], n);
++	bss->ssid_length = (uint8_t)n;
++	bss->frequency = (uint16_t)(2407u + 5u * g_net_chan[index]);
++	bss->rssi = g_net_rssi[index];
++	bss->beacon_interval = 100;
++	if (g_net_rsn_len[index] && g_net_rsn_len[index] <= sizeof(bss->elements)) {
++		memcpy(bss->elements, g_net_rsn[index], g_net_rsn_len[index]);
++		bss->elements_length = g_net_rsn_len[index];
++	}
++	return true;
++}
++
++bool apollo_wifi_link_bss(struct redwood_sta_bss *bss);
++bool
++apollo_wifi_link_bss(struct redwood_sta_bss *bss)
++{
++	for (uint32_t i = 0; i < g_nnets; i++) {
++		if (memcmp(g_nets[i], g_bss, 6) == 0) {
++			return apollo_wifi_heard(i, bss);
++		}
++	}
++	return false;
++}
++
++int apollo_wifi_tx_ether(const uint8_t *eth, uint32_t length);
++int
++apollo_wifi_tx_ether(const uint8_t *eth, uint32_t length)
++{
++	if (length < 14u || length > DP_TX_BUFSZ - 18u || !g_hs_done) {
++		return -1;
++	}
++	static uint8_t f[DP_TX_BUFSZ];
++	memset(f, 0, 24);
++	f[0] = 0x08;                                                    /* data */
++	f[1] = 0x01;                                                    /* to the distribution system */
++	memcpy(f + 4, g_bss, 6);                                        /* addr1: the access point */
++	memcpy(f + 10, eth + 6, 6);                                     /* addr2: the sender */
++	memcpy(f + 16, eth, 6);                                         /* addr3: where it is going */
++	static const uint8_t snap[6] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00 };
++	memcpy(f + 24, snap, 6);
++	f[30] = eth[12];                                                /* the ethertype, where SNAP keeps it */
++	f[31] = eth[13];
++	memcpy(f + 32, eth + 14, length - 14u);
++	return wifi_data_tx(f, 32u + length - 14u);
++}
++
+ /*
+  * One DHCP discover, which is the smallest honest question a station can ask a network.
+  *
+@@ -3483,6 +3575,14 @@ wifi_join(void)
+ 	if (g_hs_done && post >= 2u) {
+ 		wifi_peer_authorize(g_bss);
+ 	}
++	/*
++	 * And now iOS can have it. The station layer attaches en0 on a thread of its own; from here on
++	 * the frames that arrive go up to it, and configd does the asking.
++	 */
++	if (g_hs_done && post >= 2u && apollo_wifi_ready_hook) {
++		printf("SWEET WIFI: handing the link to en0\n");
++		apollo_wifi_ready_hook();
++	}
+ 	/*
+ 	 * And then something real. The dump budget goes back to zero first, so whatever comes back gets
+ 	 * printed: until now the twelve frames it allows were all spent during the handshake.
+@@ -3633,7 +3733,7 @@ static uint64_t g_rxbuf_pa;
+  * is already mapped, so nothing new has to be mapped at the wrong moment the way k64 and k146 managed.
+  */
+ #define DP_TX_BUFS      8u
+-#define DP_TX_BUFSZ     512u
++#define DP_TX_BUFSZ     2048u           /* a full Ethernet frame plus its 802.11 clothes */
+ static struct dp_ring g_tcl, g_txcomp, g_tclstat;
+ static vm_offset_t g_txbuf_va;
+ static uint64_t g_txbuf_pa;
+@@ -4251,6 +4351,35 @@ dp_rx_poll(void)
+ 					 * receive descriptor, and following a chance match into the handshake
+ 					 * would have us computing a key from noise.
+ 					 */
++					/*
++					 * And up to en0, as an Ethernet frame.
++					 *
++					 * The length is in the receive descriptor: msdu_start.info1 sits at 96
++					 * in the buffer — four for the msdu_end tag, sixty-eight for msdu_end,
++					 * four and twelve for the attention, four for its own tag — and the low
++					 * fourteen bits are the MSDU length. It counts the 802.11 header and the
++					 * SNAP but not the CCMP header, which the hardware leaves in place after
++					 * decrypting: the DHCP offer that proved this path read 360, which is 24
++					 * plus 8 plus the 328 bytes of its IP packet.
++					 */
++					uint32_t mlen = (*(const volatile uint32_t *)(bv + 96)) & 0x3fffu;
++					if (apollo_wifi_rx_hook && et != 0x888eu && mlen > 32u &&
++					    mlen <= LMAC_RX_BUFSZ - 264u - 8u && (q[1] & 0x0cu) == 0x08u) {
++						static uint8_t eth[REDWOOD_NET_FRAME_MAX];
++						uint32_t l3 = mlen - 24u - 8u;
++						if (l3 + 14u <= sizeof(eth)) {
++							for (uint32_t k = 0; k < 6u; k++) {
++								eth[k] = q[4 + k];
++								eth[6 + k] = q[16 + k];
++							}
++							eth[12] = (uint8_t)(et >> 8);
++							eth[13] = (uint8_t)et;
++							for (uint32_t k = 0; k < l3; k++) {
++								eth[14 + k] = pay[8 + k];
++							}
++							apollo_wifi_rx_hook(eth, l3 + 14u);
++						}
++					}
+ 					if (at >= 30u && at + 2u + 99u <= LMAC_RX_BUFSZ && !g_hs_done &&
+ 					    (b[at - 30u] & 0x0cu) == 0x08u && b[at - 6u] == 0xaau &&
+ 					    b[at - 5u] == 0xaau && b[at - 4u] == 0x03u) {
+@@ -7639,6 +7768,7 @@ apollo_pcie_init(void)
+ 	if (!on) {
+ 		return;
+ 	}
++	apollo_sta_init();                      /* MiniIONetworkStack, and the hook this fills when the link is up */
+ 	thread_t t;
+ 	if (kernel_thread_start(pcie_main, NULL, &t) == KERN_SUCCESS) {
+ 		thread_deallocate(t);
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+new file mode 100644
+index 0000000..89b24fa
+--- /dev/null
++++ b/bsd/dev/apollo_sta.c
+@@ -0,0 +1,190 @@
++/*
++ * en0 for apollo: the Xiaomi 10T Pro's QCA6390, under the interface iOS expects.
++ *
++ * This is flame_sta.c's job done for a radio that lives in the kernel instead of behind /dev/wlan.
++ * Everything above it is unchanged: redwood_net.c makes en0 with the interface KPI and talks Ethernet,
++ * redwood_sta.c is the station layer, redwood_apple80211.c answers wifid. All three were written for
++ * the Pixel 4 and none of them needs to know which radio is underneath.
++ *
++ * What is underneath here is bsd/dev/apollo_pcie.c, which brings the firmware up, scans, joins, answers
++ * the four-way handshake and installs the pairwise key by itself during boot. So this file does not ask
++ * it to do anything: it waits for the link to come up, attaches en0, and carries frames in both
++ * directions. The station ops exist so that the Apple80211 side has something to answer with, and they
++ * report what the radio already did rather than driving it; asking the radio to join somewhere else is
++ * for the day the handshake can be run on demand.
++ *
++ * The conversion between Ethernet and 802.11 is in apollo_pcie.c, next to the rings where the frames
++ * are, so that a frame crosses this file as the Ethernet frame it will be.
++ */
++
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/kernel.h>
++#include <sys/malloc.h>
++#include <sys/kpi_mbuf.h>
++#include <kern/thread.h>
++#include <string.h>
++
++#include <sys/redwood_net.h>
++#include <sys/redwood_sta.h>
++
++#ifdef ARM64_BOARD_CONFIG_SWEET
++
++/* what apollo_pcie.c offers (bsd/dev/apollo_pcie.c) */
++extern void (*apollo_wifi_rx_hook)(const uint8_t *frame, size_t length);
++extern void (*apollo_wifi_ready_hook)(void);
++extern int apollo_wifi_tx_ether(const uint8_t *frame, uint32_t length);
++extern void apollo_wifi_address(uint8_t address[6]);
++extern bool apollo_wifi_joined(void);
++extern bool apollo_wifi_heard(unsigned index, struct redwood_sta_bss *bss);
++extern bool apollo_wifi_link_bss(struct redwood_sta_bss *bss);
++
++static struct redwood_sta_bss sta_joined_bss;
++
++/* 2.4 GHz, which is the only band the DBS hardware mode gives this vdev */
++static const uint16_t sta_freqs[] = {
++	2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472
++};
++
++static int
++sta_power(__unused bool on)
++{
++	return 0;                               /* the radio is up from boot and stays up */
++}
++
++static int
++sta_scan(__unused const struct redwood_sta_scan *what)
++{
++	return ENOTSUP;                         /* the scan happened at boot; its results are below */
++}
++
++static void
++sta_heard(void (*each)(const struct redwood_sta_bss *bss, void *context), void *context)
++{
++	struct redwood_sta_bss t;
++	for (unsigned i = 0; apollo_wifi_heard(i, &t); i++) {
++		each(&t, context);
++	}
++}
++
++static int
++sta_join(__unused const struct redwood_sta_join *what)
++{
++	return ENOTSUP;                         /* the network is the one the boot-arg named */
++}
++
++static int
++sta_leave(void)
++{
++	return ENOTSUP;
++}
++
++static void
++sta_state(struct redwood_sta_state *state)
++{
++	memset(state, 0, sizeof(*state));
++	state->phase = apollo_wifi_joined() ? REDWOOD_STA_JOINED : REDWOOD_STA_IDLE;
++	if (state->phase == REDWOOD_STA_JOINED) {
++		if (apollo_wifi_link_bss(&sta_joined_bss)) {
++			state->bss = sta_joined_bss;
++		}
++	}
++}
++
++static unsigned
++sta_channels(struct redwood_sta_channel *channels, unsigned most)
++{
++	unsigned n = 0;
++	for (unsigned i = 0; i < sizeof(sta_freqs) / sizeof(sta_freqs[0]) && n < most; i++) {
++		channels[n].frequency = sta_freqs[i];
++		channels[n].flags = 0;
++		n++;
++	}
++	return n;
++}
++
++static struct redwood_sta_ops sta_ops = {
++	.power = sta_power,
++	.scan = sta_scan,
++	.heard = sta_heard,
++	.join = sta_join,
++	.leave = sta_leave,
++	.state = sta_state,
++	.channels = sta_channels,
++};
++
++/*
++ * One frame out. redwood_net hands an mbuf chain and keeps it; we copy, because the ring wants one
++ * flat buffer anyway and the conversion to 802.11 has to write a new header in front of the payload.
++ */
++static bool
++sta_transmit(mbuf_t packet, size_t length)
++{
++	static uint8_t frame[REDWOOD_NET_FRAME_MAX];    /* one sender at a time: redwood_net's tx lock */
++	if (length > sizeof(frame) || mbuf_copydata(packet, 0, length, frame) != 0) {
++		return false;
++	}
++	return apollo_wifi_tx_ether(frame, (uint32_t)length) == 0;
++}
++
++static void
++sta_rx(const uint8_t *frame, size_t length)
++{
++	redwood_net_input(frame, length);
++}
++
++static struct redwood_net_link sta_link = {
++	.name = "qca6390",
++	.wireless = true,
++	.up = false,
++	.transmit = sta_transmit,
++	.poll = NULL,
++};
++
++/*
++ * From the PCIe thread, once the key is in. Keep it short: the attach goes on a thread of its own,
++ * because redwood_net_attach talks to the interface KPI and the PCIe thread has a radio to watch.
++ */
++static void
++sta_bring_up(__unused void *arg, __unused wait_result_t wr)
++{
++	apollo_wifi_address(sta_link.address);
++	memcpy(sta_ops.address, sta_link.address, 6);
++	apollo_wifi_rx_hook = sta_rx;
++	if (redwood_net_attach(&sta_link)) {
++		redwood_sta_attach(&sta_ops);
++		redwood_net_link_state(true);
++		printf("apollo wifi: en0 and the station are up for iOS\n");
++	} else {
++		printf("apollo wifi: en0 would not attach\n");
++	}
++	thread_terminate(current_thread());
++}
++
++static void
++sta_ready(void)
++{
++	thread_t thread;
++	if (kernel_thread_start(sta_bring_up, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++void MiniIONetworkStackStart(void);             /* iokit/Kernel/arm/MiniIONetworkStack.cpp */
++void apollo_sta_init(void);
++void
++apollo_sta_init(void)
++{
++	MiniIONetworkStackStart();                      /* configd waits for it before the registry goes quiet */
++	apollo_wifi_ready_hook = sta_ready;
++}
++
++#else /* !ARM64_BOARD_CONFIG_SWEET */
++
++void apollo_sta_init(void);
++void
++apollo_sta_init(void)
++{
++}
++
++#endif
