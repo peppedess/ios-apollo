@@ -1,0 +1,110 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 95bcaa3..d63bf53 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4201,6 +4201,15 @@ dp_tx_kick(void)
+ 	if (said < 24u) {
+ 		said++;
+ 		printf("SWEET TX: the doorbell is rung again: head %u tail %u\n", hp, tp);
++		if (said == 1u) {
++			/*
++			 * And the state of every ring, once, at the moment it stops. k178 rang the
++			 * doorbell twenty-four times at a tail that never moved, so the lost doorbell is
++			 * not what this is: the hardware has the descriptor and will not take it. The
++			 * census says which ring is the one that is full.
++			 */
++			dp_census("tx stuck");
++		}
+ 	}
+ }
+ 
+@@ -4219,6 +4228,15 @@ dp_tx_dest(struct dp_ring *r, uint32_t *tp, const char *what)
+ 	uint32_t guard = r->entries + 1u;
+ 	while (*tp != hp && guard--) {
+ 		volatile uint32_t *e = (volatile uint32_t *)(r->va + *tp * 4u);
++		if (e[0] == 0 && e[1] == 0 && e[7] == 0) {
++			/*
++			 * An entry the hardware has not written. k178 printed sixty lines of zeros in one
++			 * go, which says the head in the shadow had run away from what is actually there:
++			 * stop at the first empty one rather than walking to it and telling the hardware
++			 * we have consumed what was never written.
++			 */
++			break;
++		}
+ 		if (g_tx_shown < 96u) {
+ 			g_tx_shown++;
+ 			printf("SWEET TX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+diff --git a/bsd/dev/redwood_net.c b/bsd/dev/redwood_net.c
+index e58daf6..cb49463 100644
+--- a/bsd/dev/redwood_net.c
++++ b/bsd/dev/redwood_net.c
+@@ -122,6 +122,36 @@ trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
+  * discovers of its own from the same hardware address (sweetdhcp), so some of the answers on the air
+  * are replies to those. These two lines say which is which.
+  */
++/*
++ * Which of the five it is, from option 53. A discover followed by another discover means the client
++ * never took the answer; a discover followed by a request means it did, and then the question is the
++ * acknowledgement. The options begin after the magic cookie, 240 bytes into the BOOTP message.
++ */
++static const char *
++dhcp_kind(const uint8_t *bootp, size_t room)
++{
++	static const char *const names[] = { "?", "DISCOVER", "OFFER", "REQUEST", "DECLINE", "ACK",
++		                             "NAK", "RELEASE", "INFORM" };
++	size_t o = 240;
++
++	if (room < 244u || bootp[236] != 0x63 || bootp[237] != 0x82 ||
++	    bootp[238] != 0x53 || bootp[239] != 0x63) {
++		return "no options";
++	}
++	while (o + 1u < room && bootp[o] != 255u) {
++		if (bootp[o] == 0) {
++			o++;
++			continue;
++		}
++		if (bootp[o] == 53u && o + 2u < room) {
++			uint8_t t = bootp[o + 2];
++			return t < sizeof(names) / sizeof(names[0]) ? names[t] : "?";
++		}
++		o += 2u + bootp[o + 1];
++	}
++	return "no type";
++}
++
+ static void
+ trace_dhcp(const char *way, const uint8_t *frame, size_t length)
+ {
+@@ -143,10 +173,11 @@ trace_dhcp(const char *way, const uint8_t *frame, size_t length)
+ 		return;
+ 	}
+ 	bootp = udp + 8;
+-	printf("net: DHCP %s %s, xid %02x%02x%02x%02x, %u->%u, yiaddr %u.%u.%u.%u, flags %02x%02x, "
++	printf("net: DHCP %s %s %s, xid %02x%02x%02x%02x, yiaddr %u.%u.%u.%u, flags %02x%02x, "
+ 	    "to %02x:%02x:%02x:%02x:%02x:%02x from %02x:%02x:%02x:%02x:%02x:%02x\n",
+ 	    way, bootp[0] == 1 ? "request" : bootp[0] == 2 ? "reply" : "?",
+-	    bootp[4], bootp[5], bootp[6], bootp[7], sport, dport,
++	    dhcp_kind(bootp, length - (size_t)(bootp - frame)),
++	    bootp[4], bootp[5], bootp[6], bootp[7],
+ 	    bootp[16], bootp[17], bootp[18], bootp[19], bootp[10], bootp[11],
+ 	    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+ 	    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
+@@ -333,14 +364,15 @@ net_output(ifnet_t ifp, mbuf_t packet)
+ 	bool sent = false;
+ 
+ 	if (length <= REDWOOD_NET_FRAME_MAX && net_link_up) {
+-		uint8_t start[96];
++		uint8_t start[384];
+ 
+ 		if ((dhcp_broadcast & 1u) != 0) {
+ 			dhcp_ask_for_broadcast(packet, length);
+ 		}
+ 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
+-		if (length >= sizeof(start) && mbuf_copydata(packet, 0, sizeof(start), start) == 0) {
+-			trace_dhcp("out", start, sizeof(start));
++		size_t have = length < sizeof(start) ? length : sizeof(start);
++		if (have >= 96u && mbuf_copydata(packet, 0, have, start) == 0) {
++			trace_dhcp("out", start, have);
+ 		}
+ 		trace_packet(packet, length);
+ 		lck_mtx_lock(&net_tx_lock);
