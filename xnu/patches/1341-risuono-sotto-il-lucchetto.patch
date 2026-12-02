@@ -1,0 +1,40 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 7011f1f..81e6e3d 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4195,23 +4195,35 @@ dp_tx_kick(void)
+ 	if (!g_tcl.va || !g_tx_hp) {
+ 		return;
+ 	}
++	/*
++	 * Under the sender's lock, and this is not a nicety. Read without it, the head can be the one
++	 * from before a frame that is going out right now, and writing it back takes the hardware's
++	 * producer index backwards -- which is not "ring it again", it is "forget the last frame", and a
++	 * source ring whose head has moved back looks full and stops. k177, which had no kick, ran to
++	 * fifty frames; k178 to k181, which had one, stopped at twenty-seven, ten, one and one.
++	 */
++	lck_mtx_lock(&tx_lock);
+ 	tp = *(volatile uint32_t *)(g_rdp_va + g_tcl.id * 4u);
+ 	hp = g_tx_hp;
+ 	if (tp != last_tp) {
++		lck_mtx_unlock(&tx_lock);
+ 		last_tp = tp;
+ 		still = 0;
+ 		return;
+ 	}
+ 	if (tp == hp) {
+ 		still = 0;
++		lck_mtx_unlock(&tx_lock);
+ 		return;                                 /* nothing owed */
+ 	}
+ 	/* the thread looks every two to ten milliseconds, so fifty times round is half a second or so */
+ 	if (++still < 50u) {
++		lck_mtx_unlock(&tx_lock);
+ 		return;
+ 	}
+ 	still = 0;
+ 	win_wr(g_tcl.r2 + 0, hp);
++	lck_mtx_unlock(&tx_lock);
+ 	if (said < 24u) {
+ 		said++;
+ 		printf("SWEET TX: the doorbell is rung again: head %u tail %u\n", hp, tp);
