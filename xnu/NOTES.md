@@ -835,3 +835,100 @@ guaio è che wifid chiede di unirsi solo a una rete che conosce, e questo
 telefono non ha mai unito nulla dalle Impostazioni: serve il pannello Wi-Fi
 funzionante e un tocco, oppure una voce scritta a mano nelle preferenze di
 wifid.
+
+## k165–k169 — iOS trasmette
+
+Tre cose, e la terza era quella che contava.
+
+**L'associazione chiesta da wifid** (1324). L'ipotesi di k164 era giusta: wifid
+pubblica a SystemConfiguration le associazioni che ha chiesto lui, e la nostra
+gliela trovavamo già fatta. Ora la stazione riporta IDLE finché wifid non chiede
+di unirsi — la radio è sulla rete tutto il tempo, la richiesta non costa niente
+— e `sta_join` accetta se la rete chiesta è quella su cui siamo. Un tocco su
+TISCALI nelle Impostazioni e l'associazione diventa sua. `sweeten0idle=0` torna
+al comportamento di prima.
+
+**Il thread di ricezione** (1325). `dp_rx_poll` girava solo dentro `wifi_wait`,
+durante la sequenza di avvio: dopo i primi settanta secondi nessuno leggeva più
+gli anelli, e il collegamento di wifid saliva a 159 s perché nessuno gli portava
+le trame. Ora c'è un thread che resta: due millisecondi fra un'occhiata e
+l'altra mentre arriva roba, dieci quando è tranquillo.
+
+**Il registro quieto dopo en0** (1326). Questo era il blocco vero.
+`MiniIONetworkStackStart()` girava al tempo di `apollo_sta_init()`, cioè a
+tredici secondi; l'InterfaceNamer di configd apriva il servizio, scriveva
+`*QUIET*` nel registro, e `SCNetworkInterfaceCopyAll()` restituiva la lista
+delle interfacce **prima** che en0 esistesse a cinquantotto. Risultato: wifid
+trovava en0 per la sua strada, ci parlava, si univa alla rete e girava in
+eterno, mentre configd non aveva mai sentito nominare l'interfaccia. Spostata la
+chiamata dopo `redwood_net_attach`, il nominatore non può chiedere prima che ci
+sia qualcosa da trovare — e iOS ha cominciato a trasmettere.
+
+	[62.242] net: the link (qca6390) is up
+	[62.274] apollo wifi: en0 out, 90 bytes, type 86dd to 33:33:00:00:00:16
+	[62.276] apollo wifi: en0 out, 342 bytes, type 0800 to ff:ff:ff:ff:ff:ff
+	[147.243] net: so far 43 frames sent (6102 bytes), 48 received (8036 bytes); dropped: 0 out, 0 in
+
+Traffico nei due sensi, zero scartate. Le 86dd sono i rapporti del multicast
+listener e mDNS di iOS; la 342 in broadcast è il suo DISCOVER del DHCP.
+
+**Il tipo sta nel primo byte** (1328). `(q[1] & 0x0c) == 0x08` invece di
+`q[0]`: `fc 0842` non passava il controllo e `084a` passava per caso, così le
+offerte DHCP arrivavano al driver a singhiozzo e lì morivano.
+
+## k170–k172 — la chiave di gruppo
+
+La risposta in broadcast che il DHCP di iOS si aspetta è cifrata con la chiave
+di gruppo, e quella sta nel messaggio tre della stretta di mano, dentro un KDE
+avvolto secondo RFC 3394 con la KEK. Lo scarto usa `aes_decrypt_key128` e
+`aes_decrypt_cbc` con IV a zero su un blocco solo — cioè ECB — da
+`<libkern/crypto/aes.h>`, che qui è BearSSL (1329).
+
+Due giri a vuoto: «la chiave di gruppo non si è scartata», poi «nessun dato di
+chiave dal messaggio tre», con una lunghezza dichiarata di 55824 byte. Il dump
+più lungo (1331) ha mostrato perché: **la stessa trama compare due volte nello
+stesso buffer**, una prima copia tagliata a centoventi byte col MIC che si
+ferma dopo sette, e una copia intera che comincia a +384. Leggere la prima dava
+numeri senza senso. 1332 prende la prima copia che sia coerente con sé stessa —
+la trama dichiara la propria lunghezza due volte, nel corpo e nel campo dei
+dati di chiave, e dove le due non coincidono la copia è monca.
+
+	[57.297] SWEET WPA: message three: body 151, key data 56, room 1632
+	[57.297] SWEET WPA: FOUR-WAY HANDSHAKE ANSWERED
+	[58.254] SWEET WPA: the group key is 16 bytes, index 1
+	[58.254] SWEET WMI: installing the group key 1, 16 bytes
+
+## k173 — l'offerta arriva e iOS la ignora
+
+Rileggendo k171 con calma, **la chiave di gruppo non era il blocco**. Le
+offerte arrivavano già prima, e in unicast — cifrate con la chiave a coppia:
+
+	[62.276] apollo wifi: en0 out, 342 bytes, type 0800 to ff:ff:ff:ff:ff:ff
+	[62.290] SWEET RX:   IPv4 192.168.1.1 -> 192.168.1.253, UDP 67 -> 68
+	[62.290] apollo wifi: en0 in, 342 bytes, type 0800
+	[80.855] SWEET NET: configd en0 add address 169.254.13.83
+
+E continua: iOS ritrasmette il DISCOVER a 66.7, 71.1, 79.3, 88.0, 98.7, 104.9,
+113.1, 121.8 — gli intervalli dell'arretramento esponenziale — e ogni volta il
+router risponde, e ogni volta la risposta entra in en0. Quindi la trama buona
+c'è, è intera (342 = 14 + i 328 byte dichiarati dall'intestazione IP), la
+conversione da 802.11 a Ethernet è giusta (destinazione da addr1, sorgente da
+addr3, SNAP scavalcato, lunghezza dal descrittore) — e il client DHCP di iOS
+non la prende.
+
+Due spiegazioni, e 1333 le distingue in un giro:
+
+- **L'identificativo di transazione.** Il driver manda tre DISCOVER suoi dallo
+  stesso indirizzo hardware (`sweetdhcp`). Se le offerte che vediamo rispondono
+  a quelli, iOS vede risposte con un numero che non è il suo e le butta, come
+  deve. 1333 stampa l'identificativo nei due sensi: se quello che esce da en0 e
+  quello che entra coincidono, l'ipotesi cade.
+- **La consegna a BPF.** IPConfiguration manda e riceve la stretta di mano
+  attraverso BPF, non attraverso lo stack IP: finché il contratto non è
+  concesso non c'è un indirizzo a cui lo stack possa rispondere, e la
+  destinazione IP dell'offerta (192.168.1.253) non è ancora nostra, quindi
+  `ip_input` la scarterebbe comunque. `redwood_net_input` chiama `bpf_tap_in`,
+  ma `bpf_tap_in` non fa niente se nessun descrittore è attaccato
+  all'interfaccia. 1333 registra `set_bpf_tap`, che BPF chiama quando un
+  descrittore si attacca e quando se ne stacca: se quella riga non compare mai,
+  nessuno sta ascoltando e l'identificativo non c'entra.
