@@ -1,0 +1,98 @@
+diff --git a/bsd/dev/redwood_net.c b/bsd/dev/redwood_net.c
+index e7b46fd..151ad63 100644
+--- a/bsd/dev/redwood_net.c
++++ b/bsd/dev/redwood_net.c
+@@ -104,6 +104,64 @@ trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
+ 	}
+ }
+ 
++/*
++ * The DHCP conversation, both ways, said always.
++ *
++ * k171 had the offer arrive and iOS ignore it: the answer from the router reaches the interface
++ * fourteen milliseconds after configd's discover goes out, is handed up whole and well formed, and
++ * configd keeps asking anyway until it gives up and writes itself a 169.254 address. An offer that
++ * reaches the interface is not yet an offer that reaches the client, and the first thing a client
++ * throws away is an answer whose transaction id is not the one it asked with. The driver sends three
++ * discovers of its own from the same hardware address (sweetdhcp), so some of the answers on the air
++ * are replies to those. These two lines say which is which.
++ */
++static void
++trace_dhcp(const char *way, const uint8_t *frame, size_t length)
++{
++	const uint8_t *ip = frame + ETHER_HDR_LEN, *udp, *bootp;
++	uint32_t ihl, sport, dport;
++
++	if (length < ETHER_HDR_LEN + 28u || (frame[12] << 8 | frame[13]) != ETHERTYPE_IP ||
++	    (ip[0] >> 4) != 4 || ip[9] != IPPROTO_UDP) {
++		return;
++	}
++	ihl = 4u * (ip[0] & 0xfu);
++	if (length < ETHER_HDR_LEN + ihl + 8u + 44u) {
++		return;
++	}
++	udp = ip + ihl;
++	sport = (uint32_t)(udp[0] << 8 | udp[1]);
++	dport = (uint32_t)(udp[2] << 8 | udp[3]);
++	if ((sport != 67u && sport != 68u) || (dport != 67u && dport != 68u)) {
++		return;
++	}
++	bootp = udp + 8;
++	printf("net: DHCP %s %s, xid %02x%02x%02x%02x, %u->%u, yiaddr %u.%u.%u.%u, flags %02x%02x, "
++	    "to %02x:%02x:%02x:%02x:%02x:%02x from %02x:%02x:%02x:%02x:%02x:%02x\n",
++	    way, bootp[0] == 1 ? "request" : bootp[0] == 2 ? "reply" : "?",
++	    bootp[4], bootp[5], bootp[6], bootp[7], sport, dport,
++	    bootp[16], bootp[17], bootp[18], bootp[19], bootp[10], bootp[11],
++	    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
++	    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
++}
++
++/*
++ * And whether anybody is listening on the other side of BPF.
++ *
++ * configd's IPConfiguration sends and receives its handshake through BPF rather than through the IP
++ * stack, because until the lease is granted there is no address for the stack to answer to. So the
++ * tap being switched on is the proof that the client is there and reading; if it never is, the frames
++ * handed up go nowhere and the transaction id does not matter.
++ */
++static errno_t
++net_set_bpf_tap(__unused ifnet_t ifp, bpf_tap_mode mode, __unused bpf_packet_func callback)
++{
++	/* (the modes are bsd/net/dlil.h's: 0 disable, 1 input, 2 output, 3 both) */
++	printf("net: en0 BPF tap mode %u: somebody is listening %s\n", (unsigned)mode,
++	    mode == 0 ? "no more" : mode == 1 ? "for what arrives" : mode == 2 ? "for what leaves" : "both ways");
++	return 0;
++}
++
+ /* ... of a frame on its way out: the start of it is enough */
+ static void
+ trace_packet(mbuf_t packet, size_t length)
+@@ -126,7 +184,12 @@ net_output(ifnet_t ifp, mbuf_t packet)
+ 	bool sent = false;
+ 
+ 	if (length <= REDWOOD_NET_FRAME_MAX && net_link_up) {
++		uint8_t start[80];
++
+ 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
++		if (length >= sizeof(start) && mbuf_copydata(packet, 0, sizeof(start), start) == 0) {
++			trace_dhcp("out", start, sizeof(start));
++		}
+ 		trace_packet(packet, length);
+ 		lck_mtx_lock(&net_tx_lock);
+ 		sent = net_link->transmit(packet, length);
+@@ -154,6 +217,7 @@ redwood_net_input(const uint8_t *frame, size_t length)
+ 	char *header;
+ 
+ 	trace_frame("in ", frame, length, length);
++	trace_dhcp("in ", frame, length);
+ 	if (net_ifp == NULL || length < ETHER_HDR_LEN || length > REDWOOD_NET_FRAME_MAX ||
+ 	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
+ 		net_count.dropped_in++;
+@@ -314,6 +378,7 @@ redwood_net_attach(const struct redwood_net_link *link)
+ 		.check_multi = ether_check_multi,
+ 		.framer_extended = ether_frameout_extended,
+ 		.ioctl = net_ioctl,
++		.set_bpf_tap = net_set_bpf_tap,
+ 		.broadcast_addr = etherbroadcastaddr,
+ 		.broadcast_len = ETHER_ADDR_LEN,
+ 	};
