@@ -689,3 +689,35 @@ per la via della gestione** — quella con cui sono uscite autenticazione e
 associazione — alternata a quella dei dati: se il firmware porta un frame
 dati anche per quella strada, si scopre in un giro solo se l'aritmetica delle
 chiavi è giusta e se quel che è rotto è soltanto il percorso dati.
+
+## k155 — HANDSHAKE RISPOSTO
+
+	[80.157] SWEET WPA: EAPOL in, key info 0x8a pairwise ack
+	[80.157] SWEET WPA: anonce +0: f4 8c 34 4e e4 2a 51 31 aa 45 6e 87 01 96 0b d8
+	[80.157] SWEET WPA: snonce +0: 14 7e 40 d8 76 ca 99 c6 9d 56 85 d1 54 54 da 2d
+	[80.157] SWEET WPA: sending EAPOL key info 0x10a, 22 byte di key data, 153 byte, management path
+	[80.180] SWEET WPA: EAPOL in, key info 0x13ca pairwise mic ack install
+	[80.180] SWEET WPA: sending EAPOL key info 0x30a, 0 byte di key data, 131 byte, data path
+	[80.180] SWEET WPA: FOUR-WAY HANDSHAKE ANSWERED
+	[80.191] SWEET TX: completion +0: d164a078 00000300 00000008 01124801 ...
+
+Ventitré millisecondi tra il nostro messaggio 2 e il messaggio 3
+dell'access point, con i bit `install` e `secure` accesi. **L'access point ha
+accettato il nostro MIC**: la PTK è giusta, la PMK è giusta, l'ordinamento
+degli indirizzi e dei nonce è giusto, il MIC HMAC-SHA1 troncato a sedici byte
+è giusto. Tutta l'aritmetica WPA2 in kernel funziona.
+
+Due cose si imparano insieme:
+
+**La via della gestione porta anche un frame dati.** Il messaggio 2 è uscito
+con `WMI_MGMT_TX_SEND`, la stessa strada di autenticazione e associazione, e
+l'access point l'ha ricevuto. Per ora è la strada che funziona.
+
+**E il percorso dati, questa volta, ha risposto.** Il messaggio 4 è andato
+nell'anello TCL e un completamento è tornato in `tx_comp0` (`hp 8`), il primo
+da quando l'anello esiste. Perché adesso e non negli otto tentativi
+precedenti resta da capire: la differenza visibile è che qui l'handshake è
+arrivato *prima* del `peer assoc` e del `vdev up`.
+
+Resta da fare: installare la PTK con `WMI_VDEV_INSTALL_KEY`, autorizzare il
+peer, e vedere se l'access point ci tiene associati.
