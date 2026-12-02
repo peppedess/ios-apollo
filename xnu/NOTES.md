@@ -430,3 +430,34 @@ lo spazio è `(coda - testa - esz)` modulo la dimensione in parole.
 
 Da sistemare quando la ricezione darà segni di vita: restituire i buffer letti
 invece di consumare la riserva.
+
+## 1301, 1302 — i frame dati arrivano
+
+Due bachi in fila, poi il risultato.
+
+**1301.** Il patch 1299 ha smesso di mappare la riserva di buffer (una
+`ml_io_map` grande è ciò che ha ucciso k144 e prima k64), ma la guardia in
+`dp_refill` continuava a chiedere l'indirizzo **virtuale**: da lì in poi
+usciva alla prima riga, sempre. k146 ha fatto tutto il giro — cinque reti,
+associazione, vdev up — con testa 960, coda 960 e zero rifornimenti.
+
+**k147, con la guardia corretta:**
+
+	posted 510 more receive buffers, 1020 of 2048 used
+	posted 510 more receive buffers, 1530 of 2048 used
+	posted 483 more receive buffers, 2048 of 2048 used
+	reo_dst1 +0: d191f800 0020fb00 0a0e1501 00000002 ...
+
+Indirizzo buffer `0xd191f800`, manager 3, **cookie 1055** — un buffer che
+abbiamo postato noi, restituito con dentro un frame. **Il percorso dati
+funziona.**
+
+**1302.** Il lettore invece no, in due modi. Avanzava la coda in **byte**
+mentre l'hardware scrive la testa in **parole**, quindi percorreva quattro
+posizioni per ognuna vera e stampava tre descrittori vuoti per ogni buono. E
+mostrava i primi 128 byte del buffer, che sono la struttura dell'hardware
+(`msdu_end`, `attention`, `msdu_start`, `mpdu_start`, `mpdu_end`, 120 byte di
+header status): il frame viene dopo tutto quello, a un offset che cambia da
+chip a chip. Invece di calcolarlo, si cerca l'ethertype **0x888e** — che è
+come si annuncia il primo messaggio del four-way — e si stampa quello che
+c'è intorno.

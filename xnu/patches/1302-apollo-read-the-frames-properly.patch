@@ -1,0 +1,76 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 124bd1f..0ea6204 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3474,28 +3474,54 @@ dp_rx_poll(void)
+ 	dp_refill();
+ 	for (uint32_t i = 0; i < g_reo_dst_n; i++) {
+ 		struct dp_ring *r = &g_reo_dst[i];
++		/*
++		 * Heads and tails in words, both of them. The hardware writes the head into the shadow as a
++		 * word offset, and k147's reader advanced the tail in bytes — so it walked four entries' worth
++		 * for every one and printed three empty slots for each real descriptor. One real one did come
++		 * through: reo_dst1, buffer address 0xd191f800, manager 3, cookie 1055, which is a buffer we
++		 * posted. The receive path works. The reader did not.
++		 */
+ 		uint32_t words = r->esz * r->entries;
+ 		uint32_t hp = *(volatile uint32_t *)(g_rdp_va + r->id * 4u);
+-		if (hp >= words * 4u) {
++		if (hp >= words) {
+ 			continue;
+ 		}
+ 		while (g_reo_tp[i] != hp) {
+-			volatile uint32_t *e = (volatile uint32_t *)(r->va + g_reo_tp[i]);
+-			if (g_rx_shown < 16u) {
++			volatile uint32_t *e = (volatile uint32_t *)(r->va + g_reo_tp[i] * 4u);
++			if (e[0] != 0u && g_rx_shown < 12u) {
+ 				g_rx_shown++;
+ 				printf("SWEET RX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+ 				    r->name, g_reo_tp[i], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+ 				uint32_t cookie = (e[1] >> 11) & 0x1fffffu;
+ 				vm_offset_t bv = 0;
+ 				if (g_rxbuf_pa && cookie < LMAC_RX_POOL) {
+-					/* one page at a time, only for a buffer a descriptor points at */
+ 					bv = ml_io_map((vm_offset_t)(g_rxbuf_pa + cookie * LMAC_RX_BUFSZ),
+ 					    LMAC_RX_BUFSZ);
+ 				}
+ 				if (bv) {
++					/*
++					 * The frame is not at the start of the buffer. A received buffer opens
++					 * with the hardware's own descriptor — msdu_end, attention, msdu_start,
++					 * mpdu_start, mpdu_end, a hundred and twenty bytes of header status —
++					 * and the payload follows all of it. Rather than compute an offset that
++					 * differs from chip to chip, look for what we are here for: the EAPOL
++					 * ethertype, 0x888e, which is how the first message of a four-way
++					 * handshake announces itself.
++					 */
+ 					const volatile uint8_t *b = (const volatile uint8_t *)bv;
+-					for (uint32_t o = 0; o < 128u; o += 16u) {
+-						printf("SWEET RX:   buf %u +%03u: %02x %02x %02x %02x %02x %02x %02x %02x "
++					uint32_t at = 0;
++					for (uint32_t o = 0; o + 1u < LMAC_RX_BUFSZ; o++) {
++						if (b[o] == 0x88u && b[o + 1u] == 0x8eu) {
++							at = o;
++							break;
++						}
++					}
++					uint32_t from = at ? (at > 32u ? at - 32u : 0u) : 0u;
++					if (at) {
++						printf("SWEET RX:   EAPOL ethertype at +%u of buffer %u\n", at, cookie);
++					}
++					for (uint32_t o = from; o < from + 128u && o < LMAC_RX_BUFSZ; o += 16u) {
++						printf("SWEET RX:   buf %u +%04u: %02x %02x %02x %02x %02x %02x %02x %02x "
+ 						    "%02x %02x %02x %02x %02x %02x %02x %02x\n", cookie, o,
+ 						    b[o + 0], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5],
+ 						    b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11],
+@@ -3503,8 +3529,8 @@ dp_rx_poll(void)
+ 					}
+ 				}
+ 			}
+-			g_reo_tp[i] += r->esz * 4u;
+-			if (g_reo_tp[i] >= words * 4u) {
++			g_reo_tp[i] += r->esz;
++			if (g_reo_tp[i] >= words) {
+ 				g_reo_tp[i] = 0;
+ 			}
+ 		}
