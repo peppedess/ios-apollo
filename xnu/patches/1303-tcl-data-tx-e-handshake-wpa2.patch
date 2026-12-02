@@ -1,0 +1,428 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 0ea6204..f6b011e 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -31,6 +31,7 @@
+ #include <libkern/crypto/sha1.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void ml_io_unmap(vm_offset_t, vm_size_t);
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void IOSleep(unsigned int milliseconds);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -1963,7 +1964,7 @@ struct vdev_start_variant {
+ 	uint32_t freq;                                                  /* 0: whatever the scan found */
+ };
+ static void wifi_vdev_start(uint32_t freq, const struct vdev_start_variant *v);
+-#define WIFI_TARGET_SSID "Pixel_7156"    /* the hotspot this work is being tested against */
++#define WIFI_TARGET_SSID "TISCALI-A14FBF"       /* the network this work is tested against */
+ static void dp_lmac_rings(void);
+ 
+ /*
+@@ -2065,14 +2066,24 @@ wpa_prf(const uint8_t *key, uint32_t keylen, const char *label, const uint8_t *d
+ }
+ 
+ /*
+- * The passphrase of the hotspot this work is tested against. It is a throwaway network put up for the
+- * purpose and taken down afterwards; nothing else is reachable with it.
++ * The passphrase of the network this work is tested against. It lives in the source and therefore in
++ * every kernel image built from it, which is worth remembering when the port is finished.
+  */
+-#define WIFI_TARGET_PSK "53954255"
++#define WIFI_TARGET_PSK "B23F81DAD1"
+ 
+ static uint8_t g_pmk[32];
+ static int g_pmk_ready;
+ 
++/* what the four-way handshake needs to remember from the association */
++static uint8_t g_bss[6];                /* the access point we joined */
++static uint8_t g_rsn_ie[72];            /* the RSN element we put in the association request */
++static uint8_t g_rsn_ie_len;
++static uint8_t g_anonce[32];            /* the access point's nonce, from message one */
++static uint8_t g_snonce[32];            /* ours, made up on the spot */
++static uint8_t g_ptk[48];               /* signing key, encryption key, traffic key */
++static uint8_t g_replay[8];
++static int g_ptk_ready, g_hs_done;
++
+ static void
+ wifi_pmk(const char *ssid)
+ {
+@@ -3209,6 +3220,12 @@ wifi_join(void)
+ 		memcpy(a + o, rsn, rsnlen);
+ 		o += rsnlen;
+ 	}
++	/* the handshake that follows needs both of these, and neither is reachable from where it runs */
++	memcpy(g_bss, g_nets[best], 6);
++	if (rsnlen && rsnlen <= sizeof(g_rsn_ie)) {
++		memcpy(g_rsn_ie, rsn, rsnlen);
++		g_rsn_ie_len = (uint8_t)rsnlen;
++	}
+ 	printf("SWEET WIFI: association request, %u bytes, RSN %u bytes\n", o, rsnlen);
+ 	g_htc.assoc_resp = 0;
+ 	wifi_mgmt_tx(a, o, freq);
+@@ -3233,8 +3250,10 @@ wifi_join(void)
+ 	dp_census("up+2s");
+ 	(void)wifi_wait(&settled, 3000, "still with the vdev up");
+ 	dp_census("up+5s");
+-	printf("SWEET WIFI: five seconds after the vdev came up, the firmware is %s\n",
+-	    g_sysfail ? "DEAD" : "alive");
++	(void)wifi_wait(&settled, 5000, "after the handshake");
++	dp_census("up+10s");
++	printf("SWEET WIFI: ten seconds after the vdev came up, the firmware is %s, handshake %s\n",
++	    g_sysfail ? "DEAD" : "alive", g_hs_done ? "answered" : "not answered");
+ }
+ 
+ /*
+@@ -3356,6 +3375,21 @@ static uint32_t g_allrings_n;
+ static vm_offset_t g_rxbuf_va;
+ static uint64_t g_rxbuf_pa;
+ 
++/*
++ * And the transmit side, which until now has never been touched.
++ *
++ * tcl_data0 is a source ring: we fill an entry, we advance the head, and the hardware reads from there up
++ * to it. Its tail comes back in the shadow array like everyone else's, and its head is a register at r2.
++ * Eight buffers of half a kilobyte each are plenty for a handshake — they live inside the ring block, which
++ * is already mapped, so nothing new has to be mapped at the wrong moment the way k64 and k146 managed.
++ */
++#define DP_TX_BUFS      8u
++#define DP_TX_BUFSZ     512u
++static struct dp_ring g_tcl, g_txcomp;
++static vm_offset_t g_txbuf_va;
++static uint64_t g_txbuf_pa;
++static uint32_t g_tx_next, g_tx_hp, g_tx_comp_tp, g_tx_shown;
++
+ static struct lmac_ring {
+ 	const char *name;
+ 	uint32_t htt_id, htt_type, pdev, entries, esz;  /* esz in 32-bit words */
+@@ -3468,10 +3502,260 @@ dp_refill(void)
+ 	}
+ }
+ 
++/*
++ * Send one frame.
++ *
++ * The descriptor is ath11k_hal_tx_cmd_desc_setup, written over the empty TCL_DATA_CMD tag that
++ * ath11k_hal_tx_init_data_ring left in word 0 of every entry: two words of buffer address info, then
++ * five words of command.
++ *
++ *	word 1	the buffer's physical address, low thirty-two bits
++ *	word 2	its top eight bits, the return buffer manager in bits 8..10 and our cookie above that.
++ *		The manager is SW0, three, which is what sends the completion to tx_comp0 rather than to
++ *		the firmware's own list; the cookie comes back in that completion, which is how the host
++ *		knows which buffer it may reuse.
++ *	word 3	what kind of send this is: a buffer (not an extension descriptor), native-wifi encapsulation
++ *		— the frame carries its own 802.11 header and the hardware fills in the sequence number and
++ *		the protection — no encryption yet, the address search left at its default, ADDRY enabled,
++ *		and in the top sixteen bits the TCL metadata, which is how the firmware learns which vdev
++ *		the frame belongs to: a type bit, the vdev id at bit 2 and the pdev id at bit 10.
++ *	word 4	the length. No checksum offload: this is not IP.
++ *	word 5	the traffic id, overwritten rather than taken from the DSCP table. Non-QoS data has no
++ *		traffic id at all, and ath11k passes sixteen into a four-bit field, which is zero.
++ *	words 6, 7	the DSCP table index, the address-search index and the cache set, all zero for a
++ *		station whose peer the firmware created for us.
++ */
++static int
++wifi_data_tx(const uint8_t *f, uint32_t len)
++{
++	if (!g_tcl.va || !g_txbuf_va) {
++		printf("SWEET TX: no transmit ring\n");
++		return -1;
++	}
++	if (len > DP_TX_BUFSZ) {
++		printf("SWEET TX: frame of %u bytes is too long\n", len);
++		return -1;
++	}
++	uint32_t slot = g_tx_next % DP_TX_BUFS;
++	vm_offset_t bv = g_txbuf_va + slot * DP_TX_BUFSZ;
++	uint64_t bp = g_txbuf_pa + slot * DP_TX_BUFSZ;
++	for (uint32_t i = 0; i < len; i++) {
++		*(volatile uint8_t *)(bv + i) = f[i];
++	}
++
++	uint32_t words = g_tcl.esz * g_tcl.entries;
++	uint32_t hp = g_tx_hp;
++	uint32_t tp = *(volatile uint32_t *)(g_rdp_va + g_tcl.id * 4u);
++	uint32_t room = (tp > hp) ? (tp - hp) : (words - hp + tp);
++	if (room <= g_tcl.esz) {
++		printf("SWEET TX: ring full, head %u tail %u\n", hp, tp);
++		return -1;
++	}
++
++	uint32_t pdev = 0;
++	(void)PE_parse_boot_argn("sweettclpdev", &pdev, sizeof(pdev));
++	uint32_t desc_id = (0u & 3u) | ((slot & 0x1ffffu) << 2);        /* mac 0, msdu = the slot, pool 0 */
++	uint32_t meta = 1u | (0u << 2) | ((pdev & 3u) << 10);           /* type 1, vdev 0 */
++	volatile uint32_t *d = (volatile uint32_t *)(g_tcl.va + hp * 4u);
++	d[0] = (324u << 1) | (28u << 10);
++	d[1] = (uint32_t)bp;
++	d[2] = (uint32_t)((bp >> 32) & 0xffu) | (3u << 8) | (desc_id << 11);
++	d[3] = (1u << 2) | (2u << 14) | (meta << 16);
++	d[4] = len & 0xffffu;
++	d[5] = (1u << 21);
++	d[6] = 0;
++	d[7] = 0;
++	__asm__ volatile ("dsb sy" ::: "memory");
++	hp += g_tcl.esz;
++	if (hp >= words) {
++		hp = 0;
++	}
++	g_tx_hp = hp;
++	win_wr(g_tcl.r2 + 0, hp);
++	g_tx_next++;
++	printf("SWEET TX: frame %u, %u bytes, slot %u, head %u tail %u, meta %#x\n",
++	    g_tx_next, len, slot, hp, tp, meta);
++	return 0;
++}
++
++/* what the completion ring says about the frames we sent */
++static void
++dp_tx_poll(void)
++{
++	if (!g_txcomp.va) {
++		return;
++	}
++	uint32_t words = g_txcomp.esz * g_txcomp.entries;
++	uint32_t hp = *(volatile uint32_t *)(g_rdp_va + g_txcomp.id * 4u);
++	if (hp >= words) {
++		return;
++	}
++	while (g_tx_comp_tp != hp) {
++		volatile uint32_t *e = (volatile uint32_t *)(g_txcomp.va + g_tx_comp_tp * 4u);
++		if (g_tx_shown < 8u) {
++			g_tx_shown++;
++			printf("SWEET TX: completion +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			    g_tx_comp_tp, e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++		}
++		g_tx_comp_tp += g_txcomp.esz;
++		if (g_tx_comp_tp >= words) {
++			g_tx_comp_tp = 0;
++		}
++	}
++	win_wr(g_txcomp.r2 + 4, g_tx_comp_tp);
++}
++
++/*
++ * The four-way handshake.
++ *
++ * Message one brought the access point's nonce. With it, our own nonce and the two addresses the pairwise
++ * transient key falls out of wpa_prf: forty-eight bytes, of which the first sixteen are the key that
++ * signs the handshake itself, the next sixteen encrypt the group key the access point sends in message
++ * three, and the last sixteen are the key the hardware will use for traffic.
++ *
++ * The inputs are ordered, not concatenated as they come: the smaller address first, then the larger, then
++ * the smaller nonce, then the larger. Both ends compute the same thing without having to agree who is who.
++ *
++ * All four messages travel unprotected — the key is installed on both sides only after the fourth — so
++ * none of this needs the hardware to decrypt anything yet.
++ */
++static void
++wpa_ptk(void)
++{
++	uint8_t in[76];
++	const uint8_t *lo = g_bss, *hi = g_htc.mac;
++	if (memcmp(g_htc.mac, g_bss, 6) < 0) {
++		lo = g_htc.mac;
++		hi = g_bss;
++	}
++	memcpy(in + 0, lo, 6);
++	memcpy(in + 6, hi, 6);
++	const uint8_t *nlo = g_anonce, *nhi = g_snonce;
++	if (memcmp(g_snonce, g_anonce, 32) < 0) {
++		nlo = g_snonce;
++		nhi = g_anonce;
++	}
++	memcpy(in + 12, nlo, 32);
++	memcpy(in + 44, nhi, 32);
++	wpa_prf(g_pmk, 32, "Pairwise key expansion", in, sizeof(in), g_ptk, sizeof(g_ptk));
++	g_ptk_ready = 1;
++	printf("SWEET WPA: pairwise transient key: signing %02x %02x %02x %02x, traffic %02x %02x %02x %02x\n",
++	    g_ptk[0], g_ptk[1], g_ptk[2], g_ptk[3], g_ptk[32], g_ptk[33], g_ptk[34], g_ptk[35]);
++}
++
++/*
++ * Build and send message two or message four. They differ in three things: whether the nonce is there,
++ * whether the secure bit is set, and whether the RSN element is carried as key data.
++ */
++static void
++wpa_send(uint32_t keyinfo, int withnonce, int withrsn)
++{
++	uint8_t f[256];
++	memset(f, 0, sizeof(f));
++	f[0] = 0x08;                                                    /* data, subtype 0 */
++	f[1] = 0x01;                                                    /* to the distribution system */
++	memcpy(f + 4, g_bss, 6);                                        /* addr1: the access point */
++	memcpy(f + 10, g_htc.mac, 6);                                   /* addr2: us */
++	memcpy(f + 16, g_bss, 6);                                       /* addr3: the BSS */
++	uint32_t o = 24;
++	static const uint8_t snap[8] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e };
++	memcpy(f + o, snap, 8);
++	o += 8;
++	uint32_t e = o;                                                 /* where the EAPOL frame starts */
++	uint32_t dl = withrsn ? g_rsn_ie_len : 0u;
++	uint32_t blen = 95u + dl;
++	f[o++] = 2;                                                     /* 802.1X-2004 */
++	f[o++] = 3;                                                     /* EAPOL-Key */
++	f[o++] = (uint8_t)(blen >> 8);
++	f[o++] = (uint8_t)blen;
++	f[o++] = 2;                                                     /* RSN key descriptor */
++	f[o++] = (uint8_t)(keyinfo >> 8);
++	f[o++] = (uint8_t)keyinfo;
++	f[o++] = 0; f[o++] = 0;                                         /* key length, zero in both */
++	memcpy(f + o, g_replay, 8);
++	o += 8;
++	if (withnonce) {
++		memcpy(f + o, g_snonce, 32);
++	}
++	o += 32;
++	o += 16 + 8 + 8;                                                /* key IV, receive counter, key id */
++	uint32_t mico = o;
++	o += 16;
++	f[o++] = (uint8_t)(dl >> 8);
++	f[o++] = (uint8_t)dl;
++	if (dl) {
++		memcpy(f + o, g_rsn_ie, dl);
++		o += dl;
++	}
++	uint8_t digest[20];
++	hmac_sha1(g_ptk, 16, f + e, o - e, digest);                     /* the key confirmation key */
++	memcpy(f + mico, digest, 16);
++	printf("SWEET WPA: sending EAPOL key info %#x, %u bytes of key data, frame %u bytes\n",
++	    keyinfo, dl, o);
++	(void)wifi_data_tx(f, o);
++}
++
++/*
++ * One received EAPOL key frame, pointed at its version byte.
++ */
++static void
++wpa_eapol_rx(const volatile uint8_t *p, uint32_t len)
++{
++	if (len < 95u || p[1] != 3) {
++		return;
++	}
++	const volatile uint8_t *k = p + 4;                              /* the key descriptor */
++	uint32_t ki = ((uint32_t)k[1] << 8) | k[2];
++	int pairwise = (ki & 0x0008u) != 0, mic = (ki & 0x0100u) != 0, ack = (ki & 0x0080u) != 0;
++	printf("SWEET WPA: EAPOL in, key info %#x%s%s%s%s\n", ki, pairwise ? " pairwise" : "",
++	    mic ? " mic" : "", ack ? " ack" : "", (ki & 0x0040u) ? " install" : "");
++	if (!pairwise) {
++		return;
++	}
++	for (uint32_t i = 0; i < 8; i++) {
++		g_replay[i] = k[5 + i];
++	}
++	if (!mic && ack) {
++		if (!g_pmk_ready) {
++			printf("SWEET WPA: message one with no master key\n");
++			return;
++		}
++		for (uint32_t i = 0; i < 32; i++) {
++			g_anonce[i] = k[13 + i];
++		}
++		/*
++		 * Our own nonce. There is no random pool to draw on this early, so take the one thing that
++		 * is never the same twice — the cycle counter, sampled across a few reads — and hash it.
++		 */
++		uint8_t seed[48];
++		for (uint32_t i = 0; i < 6; i++) {
++			uint64_t t = mach_absolute_time();
++			memcpy(seed + i * 8, &t, 8);
++		}
++		uint8_t d1[20], d2[20];
++		hmac_sha1(g_pmk, 32, seed, sizeof(seed), d1);
++		seed[0] ^= 0xa5;
++		hmac_sha1(g_pmk, 32, seed, sizeof(seed), d2);
++		memcpy(g_snonce, d1, 20);
++		memcpy(g_snonce + 20, d2, 12);
++		wpa_ptk();
++		wpa_send((ki & 7u) | 0x0008u | 0x0100u, 1, 1);          /* message two */
++	} else if (mic && ack) {
++		if (!g_ptk_ready) {
++			printf("SWEET WPA: message three before we had a key\n");
++			return;
++		}
++		wpa_send((ki & 7u) | 0x0008u | 0x0100u | 0x0200u, 0, 0);/* message four */
++		g_hs_done = 1;
++		printf("SWEET WPA: FOUR-WAY HANDSHAKE ANSWERED\n");
++	}
++}
++
+ static void
+ dp_rx_poll(void)
+ {
+ 	dp_refill();
++	dp_tx_poll();
+ 	for (uint32_t i = 0; i < g_reo_dst_n; i++) {
+ 		struct dp_ring *r = &g_reo_dst[i];
+ 		/*
+@@ -3488,10 +3772,13 @@ dp_rx_poll(void)
+ 		}
+ 		while (g_reo_tp[i] != hp) {
+ 			volatile uint32_t *e = (volatile uint32_t *)(r->va + g_reo_tp[i] * 4u);
+-			if (e[0] != 0u && g_rx_shown < 12u) {
+-				g_rx_shown++;
+-				printf("SWEET RX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+-				    r->name, g_reo_tp[i], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++			if (e[0] != 0u) {
++				int show = g_rx_shown < 12u;
++				if (show) {
++					g_rx_shown++;
++					printf("SWEET RX: %s +%u: %08x %08x %08x %08x %08x %08x %08x %08x\n",
++					    r->name, g_reo_tp[i], e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++				}
+ 				uint32_t cookie = (e[1] >> 11) & 0x1fffffu;
+ 				vm_offset_t bv = 0;
+ 				if (g_rxbuf_pa && cookie < LMAC_RX_POOL) {
+@@ -3520,13 +3807,23 @@ dp_rx_poll(void)
+ 					if (at) {
+ 						printf("SWEET RX:   EAPOL ethertype at +%u of buffer %u\n", at, cookie);
+ 					}
+-					for (uint32_t o = from; o < from + 128u && o < LMAC_RX_BUFSZ; o += 16u) {
+-						printf("SWEET RX:   buf %u +%04u: %02x %02x %02x %02x %02x %02x %02x %02x "
+-						    "%02x %02x %02x %02x %02x %02x %02x %02x\n", cookie, o,
+-						    b[o + 0], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5],
+-						    b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11],
+-						    b[o + 12], b[o + 13], b[o + 14], b[o + 15]);
++					if (show) {
++						for (uint32_t o = from; o < from + 128u && o < LMAC_RX_BUFSZ; o += 16u) {
++							printf("SWEET RX:   buf %u +%04u: %02x %02x %02x %02x %02x %02x %02x %02x "
++							    "%02x %02x %02x %02x %02x %02x %02x %02x\n", cookie, o,
++							    b[o + 0], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5],
++							    b[o + 6], b[o + 7], b[o + 8], b[o + 9], b[o + 10], b[o + 11],
++							    b[o + 12], b[o + 13], b[o + 14], b[o + 15]);
++						}
++					}
++					/*
++					 * The ethertype ends the SNAP header, so the key frame itself begins two
++					 * bytes further on. Answer it before the buffer goes away.
++					 */
++					if (at && at + 2u + 95u <= LMAC_RX_BUFSZ && !g_hs_done) {
++						wpa_eapol_rx(b + at + 2u, LMAC_RX_BUFSZ - at - 2u);
+ 					}
++					ml_io_unmap(bv, LMAC_RX_BUFSZ);
+ 				}
+ 			}
+ 			g_reo_tp[i] += r->esz;
+@@ -3677,6 +3974,10 @@ wifi_dp(void)
+ 			for (uint32_t k = 0; k < r[i].entries; k++) {
+ 				*(volatile uint32_t *)(r[i].va + k * r[i].esz * 4u) = (324u << 1) | (28u << 10);
+ 			}
++			g_tcl = r[i];                            /* so something can write to it later */
++		}
++		if (r[i].id == 106) {
++			g_txcomp = r[i];                         /* and read what came of it */
+ 		}
+ 		if (r[i].id == 8) {
+ 			/* ath11k_hal_reo_init_cmd_ring: every entry carries its command number */
+@@ -3697,6 +3998,10 @@ wifi_dp(void)
+ 			g_reo_dst_n++;
+ 		}
+ 	}
++	/* and the buffers the transmit descriptors will point at, inside the block that is already mapped */
++	if (dp_alloc(DP_TX_BUFS * DP_TX_BUFSZ, 8u, &g_txbuf_va, &g_txbuf_pa) != 0) {
++		printf("SWEET DP: no room for transmit buffers\n");
++	}
+ 	__asm__ volatile ("dsb sy" ::: "memory");
+ 	printf("SWEET DP: %u rings up, %u KiB used; REO gen %#x, TCL ctrl %#x, idle misc %#x base %#x\n",
+ 	    15, g_doff >> 10, win_rd(HAL_REO_BASE), win_rd(HAL_TCL_BASE + 0x14), win_rd(idle.r0 + 0x10),

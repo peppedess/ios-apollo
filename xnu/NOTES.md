@@ -493,3 +493,62 @@ completamenti.
 Nota pratica: in questa prova ci siamo associati a TISCALI-A14FBF, non
 all'hotspot di prova, quindi la PMK calcolata è con la password sbagliata per
 quella rete. Per chiudere davvero l'handshake serve la rete giusta.
+
+## 1303 — la trasmissione dati e le quattro vie
+
+Mancava un solo pezzo del percorso: mettere un frame in aria. Tutto il resto
+c'era — l'anello `tcl_data0` esiste dalla 1311 dei primi tentativi, le sue
+voci sono già inizializzate con il TLV `TCL_DATA_CMD` vuoto che vuole
+`ath11k_hal_tx_init_data_ring` — ma nessuno vi aveva mai scritto.
+
+**Il descrittore.** Sette parole dopo il TLV, esattamente come le scrive
+`ath11k_hal_tx_cmd_desc_setup`:
+
+	parola 1   indirizzo fisico del buffer, 32 bit bassi
+	parola 2   8 bit alti | gestore 3 (SW0) nei bit 8..10 | cookie sopra
+	parola 3   tipo buffer | encap native-wifi | nessuna cifratura |
+	           ricerca indirizzi di default | ADDRY | metadati TCL in alto
+	parola 4   la lunghezza
+	parola 5   TID sovrascritto (il dato non-QoS non ha TID: ath11k passa 16
+	           in un campo da 4 bit, che fa zero)
+	parole 6,7 indice DSCP, indice di ricerca, cache set: zero
+
+Il gestore 3 è quello che fa arrivare il completamento in `tx_comp0` invece
+che alla lista del firmware. I metadati TCL (bit 0 tipo, bit 2..9 vdev, bit
+10..11 pdev) sono come il firmware capisce di quale vdev si tratta: vdev 0,
+pdev 0, con `sweettclpdev` per provare 2 se non basta.
+
+La testa è un registro a `r2 + 0`, la coda torna nell'array ombra come per
+tutti gli altri anelli, e sono entrambe contate in parole — la lezione della
+1302, che qui era facile sbagliare di nuovo.
+
+Gli otto buffer da mezzo kilobyte stanno dentro il blocco degli anelli, che è
+già mappato: niente `ml_io_map` nuove nel momento sbagliato, che è come sono
+morti k64 e k146.
+
+**Le quattro vie.** Con il messaggio 1 in mano (ANonce, replay counter) e la
+PMK già calcolata dalla passphrase, la PTK esce da `wpa_prf` su
+"Pairwise key expansion" con i due indirizzi e i due nonce ordinati — prima
+il minore, poi il maggiore, così i due capi calcolano la stessa cosa senza
+dover concordare chi è chi. Quarantotto byte: 16 per firmare l'handshake, 16
+per la chiave di gruppo, 16 per il traffico.
+
+Il messaggio 2 è un frame dati normale: header 802.11 a tre indirizzi verso
+il DS, LLC/SNAP, ethertype 0x888e, e il corpo EAPOL con il nostro nonce,
+l'elemento RSN che avevamo messo nella richiesta di associazione, e un MIC
+HMAC-SHA1 troncato a 16 byte calcolato con i primi 16 byte della PTK sul
+frame EAPOL con il campo MIC azzerato. Il messaggio 4 è lo stesso senza
+nonce, senza key data e con il bit secure.
+
+Tutti e quattro i messaggi viaggiano in chiaro — la chiave viene installata
+sui due capi solo dopo il quarto — quindi per rispondere non serve che
+l'hardware sappia decifrare nulla.
+
+Lo SNonce lo facciamo con quel che c'è: sei letture del contatore di cicli
+passate per HMAC-SHA1 con la PMK come chiave. Non è un generatore
+crittografico, e quando ci sarà un pool vero va rifatto.
+
+**Il lettore.** La ricerca dell'ethertype EAPOL era dentro il limite dei
+dodici frame da stampare, quindi dal tredicesimo in poi non guardavamo più
+niente. Ora la ricerca è sempre, le stampe restano limitate, e la mappatura
+del buffer viene liberata subito con `ml_io_unmap` invece di accumularsi.
