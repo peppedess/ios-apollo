@@ -440,3 +440,17 @@ Da fare:
 - **la console su USB** (`sweetusb=0` nei boot-args): se si potesse leggere
   la console in diretta sul cavo cadrebbero insieme il `dd` da recovery, il
   passaggio in recovery e la latenza tra «il kernel ha fatto» e «io leggo».
+  `apollo-k1.sh` dice perche' e' spento: «Drivers that still carry Pixel 5
+  (lito) addresses stay off: USB, touch, GPU/Metal, cpufreq». Non e' rotto in
+  modo misterioso, e' solo mai stato portato su kona — e GPU, Metal e touch,
+  che erano nella stessa lista, oggi sono accesi.
+- **l'impacchettamento in WSL**: oggi il giro ha tre passi sul PC con il
+  container in mezzo (compila, impacchetta qui, avvia). `apollo-k1.sh` gira
+  in WSL come la build; gli servono i blob del firmware del telefono, che per
+  scelta non stanno in git ma si ricavano dalla ROM sulla Scrivania. Messi
+  una volta, il giro diventa un innesco solo.
+- **`tools-localbuild` non e' fissato**: `apollo-wsl.sh` clona a ogni build
+  `DenialOfGravity/ios-redfin` ramo `tools-localbuild` per gli script di
+  localbuild, riscrivendo solo `REPO_URL`. La build dipende quindi da un ramo
+  di qualcun altro nel momento in cui gira: se si muove, si muove sotto di
+  noi. Va fissato a un commit, o copiato nel repo.
