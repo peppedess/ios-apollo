@@ -1,0 +1,121 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index bcceb11..3bfdd38 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3711,7 +3711,12 @@ wifi_join(void)
+ 	 * And then something real. The dump budget goes back to zero first, so whatever comes back gets
+ 	 * printed: until now the twelve frames it allows were all spent during the handshake.
+ 	 */
+-	uint32_t dhcp = 1;
++	/*
++	 * And the driver's own probe, which is off now that iOS does its own: three discovers from the
++	 * same hardware address drew three answers with transaction ids that were not iOS's, which made
++	 * k171 and k174 harder to read than they had to be. sweetdhcp=1 brings it back.
++	 */
++	uint32_t dhcp = 0;
+ 	(void)PE_parse_boot_argn("sweetdhcp", &dhcp, sizeof(dhcp));
+ 	if (g_hs_done && dhcp) {
+ 		g_rx_shown = 0;
+diff --git a/bsd/dev/redwood_net.c b/bsd/dev/redwood_net.c
+index 151ad63..d8dbfb1 100644
+--- a/bsd/dev/redwood_net.c
++++ b/bsd/dev/redwood_net.c
+@@ -54,6 +54,9 @@ static struct {
+ #define NAMES_MAX       3000
+ static uint32_t net_trace, net_names;
+ 
++/* Boot-arg sweetdhcpbcast=0 leaves iOS's DHCP requests alone (dhcp_ask_for_broadcast, below). */
++static uint32_t dhcp_broadcast = 1;
++
+ static void
+ trace_frame(const char *way, const uint8_t *frame, size_t length, size_t whole)
+ {
+@@ -174,6 +177,68 @@ trace_packet(mbuf_t packet, size_t length)
+ 	}
+ }
+ 
++/*
++ * The broadcast bit, set on the way out of a DHCP request.
++ *
++ * k174 said, to the millisecond, why iOS never takes the address it is offered:
++ *
++ *	[62.681] net: en0 BPF tap mode 3: somebody is listening both ways
++ *	[62.681] apollo wifi: en0 out, 342 bytes, type 0800 to ff:ff:ff:ff:ff:ff
++ *	[62.681] net: en0 BPF tap mode 0: somebody is listening no more
++ *	[62.697] net: DHCP in  reply, xid d2459a23, yiaddr 192.168.1.253, flags 0000
++ *
++ * configd's IPConfiguration opens a BPF descriptor, writes the discover through it and closes it
++ * again in the same millisecond: it uses BPF to send, because until the lease is granted there is no
++ * address to send from, and nothing else. Sixteen milliseconds later the answer arrives, with the
++ * right transaction id, well formed, and there is nobody attached to BPF to receive it. The IP stack
++ * cannot have it either: the answer is addressed to 192.168.1.253, which is the address being
++ * offered and not yet one of ours, so ip_input throws it away as somebody else's.
++ *
++ * Which leaves the bit the protocol keeps for exactly this. A client that cannot receive a packet
++ * addressed to an address it does not have yet sets the broadcast flag in its request, and the
++ * server answers to 255.255.255.255 instead; and a broadcast the stack does accept, on an interface
++ * with no address, and delivers to the socket IPConfiguration has bound to port 68. iOS leaves the
++ * flag clear because on Apple's own hardware something keeps listening; here nothing does, so the
++ * flag goes in on the way out, two bytes before the frame leaves.
++ *
++ * The flag sits in the BOOTP message, so the IP header's checksum is untouched. The UDP checksum
++ * would no longer match, and rather than recompute it over three hundred bytes it goes to zero,
++ * which for IPv4 means "not computed" and is what most clients send in the first place.
++ */
++static void
++dhcp_ask_for_broadcast(mbuf_t packet, size_t length)
++{
++	uint8_t f[96];
++	uint32_t ihl, off;
++
++	if (length < sizeof(f) || mbuf_copydata(packet, 0, sizeof(f), f) != 0) {
++		return;
++	}
++	if ((f[12] << 8 | f[13]) != ETHERTYPE_IP || (f[14] >> 4) != 4 || f[14 + 9] != IPPROTO_UDP) {
++		return;
++	}
++	ihl = 4u * (f[14] & 0xfu);
++	off = ETHER_HDR_LEN + ihl;
++	if (off + 8u + 12u > sizeof(f) || (f[off] << 8 | f[off + 1]) != 68u ||
++	    (f[off + 2] << 8 | f[off + 3]) != 67u || f[off + 8] != 1u) {
++		return;
++	}
++	if ((f[off + 8 + 10] & 0x80u) != 0) {
++		return;                                 /* it asked already */
++	}
++	f[off + 8 + 10] |= 0x80u;                       /* flags: broadcast */
++	f[off + 6] = 0;                                 /* and the UDP checksum is no longer computed */
++	f[off + 7] = 0;
++	if (mbuf_copyback(packet, 0, sizeof(f), f, MBUF_DONTWAIT) == 0) {
++		static uint32_t said;
++		if (said < 8u) {
++			said++;
++			printf("net: DHCP out: the answer is asked for in broadcast (xid %02x%02x%02x%02x)\n",
++			    f[off + 8 + 4], f[off + 8 + 5], f[off + 8 + 6], f[off + 8 + 7]);
++		}
++	}
++}
++
+ /* ---- the interface -------------------------------------------------------------------------------- */
+ 
+ /* The stack has a frame to send (a chain of mbufs that starts with the Ethernet header). */
+@@ -184,8 +249,11 @@ net_output(ifnet_t ifp, mbuf_t packet)
+ 	bool sent = false;
+ 
+ 	if (length <= REDWOOD_NET_FRAME_MAX && net_link_up) {
+-		uint8_t start[80];
++		uint8_t start[96];
+ 
++		if (dhcp_broadcast) {
++			dhcp_ask_for_broadcast(packet, length);
++		}
+ 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
+ 		if (length >= sizeof(start) && mbuf_copydata(packet, 0, sizeof(start), start) == 0) {
+ 			trace_dhcp("out", start, sizeof(start));
+@@ -437,5 +505,6 @@ void
+ redwood_net_init(void)
+ {
+ 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
++	PE_parse_boot_argn("sweetdhcpbcast", &dhcp_broadcast, sizeof(dhcp_broadcast));
+ 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
+ }
