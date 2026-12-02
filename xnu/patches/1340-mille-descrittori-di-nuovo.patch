@@ -1,0 +1,30 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index cba9498..7011f1f 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3786,7 +3786,7 @@ wifi_join(void)
+  * passes of firmware segments, two MHI blocks and two copies of m3 — and k64 died trying. A thousand is
+  * plenty for an association and a trickle of traffic, and sweetdplinks still overrides it.
+  *
+- * Sixteen thousand now, and the reason is k179's census, taken at the moment the transmit ring stops:
++ * Sixteen thousand was tried and put back. The reason to try was k179's census, taken at the moment the transmit ring stops:
+  * tcl_data0 has eleven descriptors written and ten taken, the completion ring is drained to its last
+  * entry, and wbm_rel — the ring through which the software hands link descriptors back to the WBM —
+  * has never been touched, by us or by anything else. Which is the shape of a pool that empties: every
+@@ -3795,11 +3795,12 @@ wifi_join(void)
+  * frames, or fourteen, or fifty, depending on what has come in meanwhile, and no amount of ringing
+  * the doorbell moves it.
+  *
+- * Handing them back properly is the real repair and belongs in the receive path. Sixteen thousand is
+- * the measurement: if the stall moves out by sixteen times, the pool is what it was. Two megabytes
+- * from a pool that has seven hundred, so k64's worry does not apply.
++ * The measurement said no. k180 ran with sixteen thousand and stopped after one frame instead of
++ * eleven -- worse, not sixteen times better -- so the idle list is not the thing that empties, and a
++ * bigger one upsets something else besides. Back to a thousand; sweetdplinks still overrides it, and
++ * what the census found about wbm_rel is still true and still worth repairing, but it is not this.
+  */
+-#define DP_LINK_DESCS           16384u
++#define DP_LINK_DESCS           1024u
+ #define DP_LINK_DESC_SIZE       128u
+ #define DP_LINK_BLOCK           (DP_LINK_DESCS * DP_LINK_DESC_SIZE + DP_LINK_DESC_SIZE)
+ #define DP_ID_WBM_IDLE          104u
