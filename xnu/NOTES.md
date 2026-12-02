@@ -666,3 +666,26 @@ Quindi mac e pdev del descrittore sono le due cose che più probabilmente
 sbagliamo, e l'access point ci dà quattro tentativi prima di buttarci fuori:
 una combinazione per ritrasmissione, `sweettclsweep=0` per fermare il giro e
 `sweettcllmac`/`sweettclpdev` per fissarli.
+
+## 1308/1309 — otto combinazioni e nessun completamento
+
+k153 ha provato mac e pdev, zero e uno, tutte e quattro: niente. k154 ha
+provato i metadati che nominano il peer (il firmware ci dà il suo id
+nell'HTT peer map: vdev 0, peer id 2) e gli altri due valori di pdev: niente.
+Otto descrittori diversi, tutti consumati dal TCL, nessun completamento in
+`tx_comp0`, niente in `tcl_status`, niente in `wbm_rel`.
+
+Il descrittore però è giusto parola per parola — l'ho ricontrollato campo per
+campo contro `ath11k_hal_tx_cmd_desc_setup` e le maschere di `hal_desc.h`.
+
+**La crittografia è giusta.** La PMK che il kernel calcola dalla passphrase,
+`4c ff c5 c1 14 d3 d9 6a`, coincide byte per byte con
+`hashlib.pbkdf2_hmac('sha1', passphrase, ssid, 4096, 32)` calcolata qui
+fuori: `hmac_sha1` e `pbkdf2_sha1` nel kernel sono corretti.
+
+Quindi la 1309 fa due cose. Mette i due nonce nel log, così la PTK si può
+ricalcolare fuori dal telefono e confrontare. E manda il messaggio 2 **anche
+per la via della gestione** — quella con cui sono uscite autenticazione e
+associazione — alternata a quella dei dati: se il firmware porta un frame
+dati anche per quella strada, si scopre in un giro solo se l'aritmetica delle
+chiavi è giusta e se quel che è rotto è soltanto il percorso dati.

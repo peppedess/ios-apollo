@@ -1,0 +1,67 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index d19df59..54513bc 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2120,6 +2120,7 @@ static uint8_t g_snonce[32];            /* ours, made up on the spot */
+ static uint8_t g_ptk[48];               /* signing key, encryption key, traffic key */
+ static uint8_t g_replay[8];
+ static int g_ptk_ready, g_hs_done;
++static uint32_t g_hs_try;
+ 
+ static void
+ wifi_pmk(const char *ssid)
+@@ -3739,6 +3740,23 @@ wpa_ptk(void)
+ 	memcpy(in + 44, nhi, 32);
+ 	wpa_prf(g_pmk, 32, "Pairwise key expansion", in, sizeof(in), g_ptk, sizeof(g_ptk));
+ 	g_ptk_ready = 1;
++	/* both nonces, so the key can be recomputed off the phone and checked against this one */
++	for (uint32_t i = 0; i < 32; i += 16) {
++		printf("SWEET WPA: anonce +%u: %02x %02x %02x %02x %02x %02x %02x %02x "
++		    "%02x %02x %02x %02x %02x %02x %02x %02x\n", i,
++		    g_anonce[i + 0], g_anonce[i + 1], g_anonce[i + 2], g_anonce[i + 3],
++		    g_anonce[i + 4], g_anonce[i + 5], g_anonce[i + 6], g_anonce[i + 7],
++		    g_anonce[i + 8], g_anonce[i + 9], g_anonce[i + 10], g_anonce[i + 11],
++		    g_anonce[i + 12], g_anonce[i + 13], g_anonce[i + 14], g_anonce[i + 15]);
++	}
++	for (uint32_t i = 0; i < 32; i += 16) {
++		printf("SWEET WPA: snonce +%u: %02x %02x %02x %02x %02x %02x %02x %02x "
++		    "%02x %02x %02x %02x %02x %02x %02x %02x\n", i,
++		    g_snonce[i + 0], g_snonce[i + 1], g_snonce[i + 2], g_snonce[i + 3],
++		    g_snonce[i + 4], g_snonce[i + 5], g_snonce[i + 6], g_snonce[i + 7],
++		    g_snonce[i + 8], g_snonce[i + 9], g_snonce[i + 10], g_snonce[i + 11],
++		    g_snonce[i + 12], g_snonce[i + 13], g_snonce[i + 14], g_snonce[i + 15]);
++	}
+ 	printf("SWEET WPA: pairwise transient key: signing %02x %02x %02x %02x, traffic %02x %02x %02x %02x\n",
+ 	    g_ptk[0], g_ptk[1], g_ptk[2], g_ptk[3], g_ptk[32], g_ptk[33], g_ptk[34], g_ptk[35]);
+ }
+@@ -3790,9 +3808,27 @@ wpa_send(uint32_t keyinfo, int withnonce, int withrsn)
+ 	uint8_t digest[20];
+ 	hmac_sha1(g_ptk, 16, f + e, o - e, digest);                     /* the key confirmation key */
+ 	memcpy(f + mico, digest, 16);
+-	printf("SWEET WPA: sending EAPOL key info %#x, %u bytes of key data, frame %u bytes\n",
+-	    keyinfo, dl, o);
+-	(void)wifi_data_tx(f, o);
++	/*
++	 * By which road.
++	 *
++	 * Eight combinations of the transmit descriptor have now gone into the TCL ring, been consumed,
++	 * and produced not one completion and no answer from the access point. Meanwhile the management
++	 * path — the frame handed to the firmware over WMI, which is how authentication and association
++	 * went out — works. The firmware may well carry a data frame that way too, and if it does we
++	 * learn two things at once: that the key arithmetic is right, and that what is broken is the
++	 * data path and nothing else. So the retries alternate: management, data, management, data.
++	 */
++	uint32_t via = 0;
++	(void)PE_parse_boot_argn("sweeteapolvia", &via, sizeof(via));
++	int usemgmt = (via == 2u) || (via == 0u && (g_hs_try & 1u) == 0u);
++	g_hs_try++;
++	printf("SWEET WPA: sending EAPOL key info %#x, %u bytes of key data, frame %u bytes, %s path\n",
++	    keyinfo, dl, o, usemgmt ? "management" : "data");
++	if (usemgmt) {
++		wifi_mgmt_tx(f, o, 2412);
++	} else {
++		(void)wifi_data_tx(f, o);
++	}
+ }
+ 
+ /*
