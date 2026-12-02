@@ -1,0 +1,55 @@
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index 5d18de5..7640a86 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -123,18 +123,39 @@ sta_transmit(mbuf_t packet, size_t length)
+ 	if (length > sizeof(frame) || mbuf_copydata(packet, 0, length, frame) != 0) {
+ 		return false;
+ 	}
++	if (sta_seen_out < 8u) {
++		sta_seen_out++;
++		printf("apollo wifi: en0 out, %zu bytes, type %02x%02x to "
++		    "%02x:%02x:%02x:%02x:%02x:%02x\n", length, frame[12], frame[13],
++		    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]);
++	}
+ 	return apollo_wifi_tx_ether(frame, (uint32_t)length) == 0;
+ }
+ 
++static unsigned sta_seen_in, sta_seen_out;
++
+ static void
+ sta_rx(const uint8_t *frame, size_t length)
+ {
++	if (sta_seen_in < 8u) {
++		sta_seen_in++;
++		printf("apollo wifi: en0 in, %zu bytes, type %02x%02x\n", length, frame[12], frame[13]);
++	}
+ 	redwood_net_input(frame, length);
+ }
+ 
++/*
++ * Wireless, or not.
++ *
++ * With `wireless` set, iOS treats en0 as a radio and waits for wifid to say it is associated before
++ * configd will configure it; k161 showed wifid interrogating the interface busily and nothing moving.
++ * Without it, en0 is an Ethernet cable as far as the system is concerned and DHCP starts at once,
++ * which is the shortest road to the network actually working. sweeten0wifi=1 puts the radio back for
++ * the day the Apple80211 answers are good enough to satisfy wifid.
++ */
+ static struct redwood_net_link sta_link = {
+ 	.name = "qca6390",
+-	.wireless = true,
++	.wireless = false,
+ 	.up = false,
+ 	.transmit = sta_transmit,
+ 	.poll = NULL,
+@@ -147,6 +168,9 @@ static struct redwood_net_link sta_link = {
+ static void
+ sta_bring_up(__unused void *arg, __unused wait_result_t wr)
+ {
++	uint32_t wifi = 0;
++	(void)PE_parse_boot_argn("sweeten0wifi", &wifi, sizeof(wifi));
++	sta_link.wireless = wifi != 0;
+ 	apollo_wifi_address(sta_link.address);
+ 	memcpy(sta_ops.address, sta_link.address, 6);
+ 	apollo_wifi_rx_hook = sta_rx;
