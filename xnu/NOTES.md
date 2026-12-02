@@ -586,3 +586,28 @@ venti al secondo, due righe di log a testa. In k149b hanno riempito il log sei
 secondi dopo che il vdev era salito, cioè esattamente dove comincia la parte
 che ci interessa. Dal ventunesimo in poi l'annuncio non si stampa più; i frame
 si analizzano e le reti si stampano come prima.
+
+## 1305 — le due mappature che non sono una coppia
+
+La 1304 ha allineato alla pagina e non è bastato: k150 è morto allo stesso
+punto, un secondo e mezzo dopo che il vdev era salito. La prima riga del log
+del giro dopo lo dice senza giri di parole — *"iBoot didn't extract panic log
+from previous session crash"* — quindi è un panic, non un blocco.
+
+E in `osfmk/arm/io_map.c` c'è scritto perché:
+
+	kmem_alloc(unmappable ? kernel_map : io_submap, &start, alloc_size,
+	    KMA_NOFAIL | KMA_PAGEABLE | (unmappable ? KMA_DATA : KMA_PERMANENT), ...)
+
+`ml_io_map` passa `unmappable = false`: prende dal **io_submap** — trentadue
+megabyte che i driver SWEET mappano una volta e non restituiscono mai, come
+dice il commento lì sopra — e con **KMA_PERMANENT**. `ml_io_unmap` fa
+`kmem_free(kernel_map, ...)`. Mappa sbagliata e allocazione permanente: non
+sono una coppia, e passare l'indirizzo dell'una all'altra fa panic.
+
+Quella che si smonta è `ml_io_map_unmappable(pa, size, VM_WIMG_IO)`, che
+alloca da `kernel_map` con `KMA_DATA`; il suo opposto è `ml_io_unmap`.
+
+Perché intermittente: il panic scatta solo quando arriva davvero un frame
+dati, e in k149 (primo giro della stessa immagine) in quella finestra non ne
+arrivò nessuno — il log non ha una sola riga `SWEET RX`.

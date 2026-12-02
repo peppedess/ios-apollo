@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index adbc93f..7459b9e 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -31,7 +31,22 @@
+ #include <libkern/crypto/sha1.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++/*
++ * The two that go together.
++ *
++ * ml_io_map takes its address range from io_submap with KMA_PERMANENT — thirty-two megabytes that the
++ * SWEET drivers map once and never give back, as io_map.c says in so many words. ml_io_unmap frees from
++ * kernel_map. They are not a pair: handing one's address to the other panics, which is what took the
++ * kernel down in k149b and k150 about a second and a half after the vdev came up, the moment the first
++ * data frame arrived and the reader tried to tidy up after itself.
++ *
++ * ml_io_map_unmappable is the one that allocates from kernel_map, and ml_io_unmap is its opposite.
++ */
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t, vm_size_t, uint32_t);
+ extern void ml_io_unmap(vm_offset_t, vm_size_t);
++#ifndef VM_WIMG_IO
++#define VM_WIMG_IO      0x7
++#endif
+ extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+ extern void IOSleep(unsigned int milliseconds);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+@@ -3829,7 +3844,7 @@ dp_rx_poll(void)
+ 				if (g_rxbuf_pa && cookie < LMAC_RX_POOL) {
+ 					uint64_t ba = g_rxbuf_pa + (uint64_t)cookie * LMAC_RX_BUFSZ;
+ 					uint64_t pg = ba & ~0xfffull;
+-					bmap = ml_io_map((vm_offset_t)pg, 0x1000);
++					bmap = ml_io_map_unmappable((vm_offset_t)pg, 0x1000, VM_WIMG_IO);
+ 					if (bmap) {
+ 						bv = bmap + (vm_offset_t)(ba - pg);
+ 					}
