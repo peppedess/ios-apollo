@@ -1,0 +1,20 @@
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index b8acc88..0cdbebe 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -26,6 +26,7 @@
+ #include <sys/systm.h>
+ 
+ extern kern_return_t thread_terminate(thread_t thread);
++extern void MiniIONetworkStackStart(void);      /* iokit/Kernel/arm/MiniIONetworkStack.cpp */
+ 
+ #ifdef ARM64_BOARD_CONFIG_SWEET
+ 
+@@ -258,7 +259,6 @@ sta_ready(void)
+ 	}
+ }
+ 
+-void MiniIONetworkStackStart(void);             /* iokit/Kernel/arm/MiniIONetworkStack.cpp */
+ void apollo_sta_init(void);
+ void
+ apollo_sta_init(void)
