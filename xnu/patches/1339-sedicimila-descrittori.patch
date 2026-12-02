@@ -1,0 +1,27 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index d63bf53..cba9498 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3785,8 +3785,21 @@ wifi_join(void)
+  * 1024 link descriptors, not 32768. ath11k asks for 32768 — four megabytes in one piece on top of two
+  * passes of firmware segments, two MHI blocks and two copies of m3 — and k64 died trying. A thousand is
+  * plenty for an association and a trickle of traffic, and sweetdplinks still overrides it.
++ *
++ * Sixteen thousand now, and the reason is k179's census, taken at the moment the transmit ring stops:
++ * tcl_data0 has eleven descriptors written and ten taken, the completion ring is drained to its last
++ * entry, and wbm_rel — the ring through which the software hands link descriptors back to the WBM —
++ * has never been touched, by us or by anything else. Which is the shape of a pool that empties: every
++ * frame in either direction takes a link descriptor, the receive side gives none back, and when the
++ * idle list runs dry the TCL has nowhere to put the next frame and stops taking them. After eleven
++ * frames, or fourteen, or fifty, depending on what has come in meanwhile, and no amount of ringing
++ * the doorbell moves it.
++ *
++ * Handing them back properly is the real repair and belongs in the receive path. Sixteen thousand is
++ * the measurement: if the stall moves out by sixteen times, the pool is what it was. Two megabytes
++ * from a pool that has seven hundred, so k64's worry does not apply.
+  */
+-#define DP_LINK_DESCS           1024u
++#define DP_LINK_DESCS           16384u
+ #define DP_LINK_DESC_SIZE       128u
+ #define DP_LINK_BLOCK           (DP_LINK_DESCS * DP_LINK_DESC_SIZE + DP_LINK_DESC_SIZE)
+ #define DP_ID_WBM_IDLE          104u
