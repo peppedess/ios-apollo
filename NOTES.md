@@ -402,3 +402,41 @@ all upstream patches. Kernels "0151"/"0152" in the logs = 0901/0902.
 - 1149 apollo-rddm-assert: k13a: the dump arrives (4.5 MiB, 3.2 s) and holds "Asserted in:0x1503340:0x1530258, line#502" plus the J3S board data symbol, so the firmware does load our calibration and then asserts. Both addresses fall in code segments of amss20.bin, not strings, so print 192 bytes around every "Assert" in all nine pieces and every text run of 28 characters or more. Also set up the CE4 (host->target HTT) and CE7 source rings, which ath11k_ce_init_pipes creates and we did not.
 - 1150 apollo-wmi-minimal: k13b: the assert record sits next to "cmnos_thread.c", so the firmware asserts at line 502 of its thread layer. ath11k order confirmed (core.c): wlan_cfg/wlan_mode, ce_init_pipes, dp_alloc, then htc, service ready, dp_pdev_reo_setup, wmi_cmd_init - so the whole HAL/DP ring setup precedes INIT and we have none of it. Boot-arg sweetwmimin=1 asks for one vdev and four peers: if that asserts too, the config is not the missing piece and the DP rings are.
 - mkadt: apollo virtual-timer-intid 27 (kona DT timer PPIs 13/14/11/12; redfin's 19 left the timer silent: every sleep, the 30 s IORTC wait and the WDT pet thread hung, then the watchdog reset the phone)
+
+## 2 dicembre 2026 — il giro da tre minuti
+
+Il collo di bottiglia del lavoro sul Wi-Fi non e' la difficolta': sono i tre
+minuti per prova e le dieci prove a notte. Misurato: build ~70 s, run ~200 s,
+di cui attese fisse `ping -n 120`, `ping -n 30`, `ping -n 12`. Il kernel fa il
+lavoro Wi-Fi tra i 70 e i 92 secondi di vita sua; tutto il resto e' aspettare.
+
+Fatto:
+
+- **build in parallelo al telefono** (`tools/go/zb-build.bat`): la
+  compilazione non tocca il telefono, quindi parte staccata e il guardiano
+  torna al suo giro. 70 s.
+- **sondare invece di contare** (`tools/go/bf-run.bat`): `fastboot devices` e
+  `adb devices` sondati, non attesi a tempo. Recupera secondi subito ed e'
+  cio' che rende utile abbassare `flamereboot`.
+- **la coda del lavoro Wi-Fi** (patch 1310): i venti secondi finali solo
+  quando leggiamo il log del firmware, che lo spedisce solo quando il suo
+  anello si riempie. Senza quello, due secondi. Il lavoro chiude a ~72 s e
+  `flamereboot` puo' scendere a 85.
+
+Da fare:
+
+- **la build veloce**: il make vero dura 8 secondi, gli altri sessanta sono
+  clone del repo e 462 patch applicate ogni volta per cambiare un file.
+  `apollo-wsl.sh` sincronizza gia' solo i file cambiati nell'albero di
+  lavoro: serve un modo che salti clone e patch quando il diff e' solo in
+  `bsd/dev/apollo_pcie.c`. Da 70 a ~15 secondi.
+- **piu' esperimenti per avvio**: dove le ipotesi sono enumerabili (come le
+  otto combinazioni del descrittore TCL) il kernel puo' scorrerle in un boot
+  solo, una per ritrasmissione dell'access point. Non riduce il giro, riduce
+  il numero di giri.
+- **i settanta secondi prima che il Wi-Fi parta**: il thread parte tardi nel
+  boot, dopo SpringBoard. Se la radio non dipende da iOS avviato sono
+  cinquanta secondi, ma va capito prima perche' parte li'.
+- **la console su USB** (`sweetusb=0` nei boot-args): se si potesse leggere
+  la console in diretta sul cavo cadrebbero insieme il `dd` da recovery, il
+  passaggio in recovery e la latenza tra «il kernel ha fatto» e «io leggo».
