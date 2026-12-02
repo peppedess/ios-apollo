@@ -1,0 +1,128 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index a8a63f0..95bcaa3 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4157,6 +4157,53 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 	return 0;
+ }
+ 
++/*
++ * A second ring of the doorbell, for the one that went missing.
++ *
++ * 1336 put a lock on the register window and the transmit ring went from eleven frames to fifty
++ * before it stopped, which says the race was real and says it was not the only thing. A doorbell is
++ * one register write and there is nothing to acknowledge it: if it is lost, for whatever reason, the
++ * hardware is sitting on descriptors it has been told nothing about, and nothing will ever tell it
++ * again -- the next frame writes a head further on and rings for that one instead.
++ *
++ * So the receive thread looks, every time round, at whether the tail has moved since last time. If
++ * the head is ahead of the tail and the tail has not moved in half a second, the head is written
++ * again. A doorbell that was heard the first time loses nothing by being rung twice: the head is the
++ * same number, and the hardware works through to it either way.
++ */
++static void
++dp_tx_kick(void)
++{
++	static uint32_t last_tp, still;
++	static uint32_t said;
++	uint32_t tp, hp;
++
++	if (!g_tcl.va || !g_tx_hp) {
++		return;
++	}
++	tp = *(volatile uint32_t *)(g_rdp_va + g_tcl.id * 4u);
++	hp = g_tx_hp;
++	if (tp != last_tp) {
++		last_tp = tp;
++		still = 0;
++		return;
++	}
++	if (tp == hp) {
++		still = 0;
++		return;                                 /* nothing owed */
++	}
++	/* the thread looks every two to ten milliseconds, so fifty times round is half a second or so */
++	if (++still < 50u) {
++		return;
++	}
++	still = 0;
++	win_wr(g_tcl.r2 + 0, hp);
++	if (said < 24u) {
++		said++;
++		printf("SWEET TX: the doorbell is rung again: head %u tail %u\n", hp, tp);
++	}
++}
++
+ /* what the completion ring says about the frames we sent */
+ static void
+ dp_tx_dest(struct dp_ring *r, uint32_t *tp, const char *what)
+@@ -4438,6 +4485,7 @@ dp_rx_poll(void)
+ {
+ 	dp_refill();
+ 	dp_tx_poll();
++	dp_tx_kick();
+ 	for (uint32_t i = 0; i < g_reo_dst_n; i++) {
+ 		struct dp_ring *r = &g_reo_dst[i];
+ 		/*
+diff --git a/bsd/netinet/udp_usrreq.c b/bsd/netinet/udp_usrreq.c
+index 2013c7d..4f1ca66 100644
+--- a/bsd/netinet/udp_usrreq.c
++++ b/bsd/netinet/udp_usrreq.c
+@@ -62,6 +62,7 @@
+ 
+ #include <sys/param.h>
+ #include <sys/systm.h>
++#include <pexpert/pexpert.h>
+ #include <sys/kernel.h>
+ #include <sys/malloc.h>
+ #include <sys/mbuf.h>
+@@ -148,6 +149,9 @@ SYSCTL_INT(_net_inet_udp, OID_AUTO, log_in_vain, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &udp_log_in_vain, 0, "Log all incoming UDP packets");
+ 
+ static int blackhole = 0;
++/* Boot-arg sweetdhcptrace=0: no word about the DHCP answers in udp_input (bsd/dev/redwood_net.c). */
++static uint32_t udp_dhcp_trace = 1;
++
+ SYSCTL_INT(_net_inet_udp, OID_AUTO, blackhole, CTLFLAG_RW | CTLFLAG_LOCKED,
+     &blackhole, 0, "Do not send port unreachables for refused connects");
+ 
+@@ -239,6 +243,8 @@ udp_init(struct protosw *pp, struct domain *dp)
+ 	static int udp_initialized = 0;
+ 	struct inpcbinfo        *pcbinfo;
+ 
++	PE_parse_boot_argn("sweetdhcptrace", &udp_dhcp_trace, sizeof(udp_dhcp_trace));
++
+ 	VERIFY((pp->pr_flags & (PR_INITIALIZED | PR_ATTACHED)) == PR_ATTACHED);
+ 
+ 	if (udp_initialized) {
+@@ -383,6 +389,20 @@ udp_input(struct mbuf *m, int iphlen)
+ 
+ 	isbroadcast = in_broadcast(ip->ip_dst, ifp);
+ 
++	/*
++	 * A word about the DHCP answers, which is here and not in the driver because the driver has
++	 * already done its part by then. k177 had the answer arrive, be turned into the broadcast a
++	 * client without an address can receive, and iOS go on asking as if nothing had come: the frame
++	 * is well formed and the checksums are right, so what is left is whether it gets this far and
++	 * whether anybody is bound to the port. Two lines say which. (sweetdhcptrace=0 silences them.)
++	 */
++	if (udp_dhcp_trace != 0 && ntohs(uh->uh_dport) == 68) {
++		printf("udp: a DHCP answer for %u.%u.%u.%u, broadcast %d, mbuf flags %#x, checksum %04x\n",
++		    ((u_char *)&ip->ip_dst)[0], ((u_char *)&ip->ip_dst)[1], ((u_char *)&ip->ip_dst)[2],
++		    ((u_char *)&ip->ip_dst)[3], isbroadcast, m->m_flags & (M_BCAST | M_MCAST),
++		    ntohs(uh->uh_sum));
++	}
++
+ 	if (IN_MULTICAST(ntohl(ip->ip_dst.s_addr)) || isbroadcast) {
+ 		int reuse_sock = 0, mcast_delivered = 0;
+ 
+@@ -577,6 +597,9 @@ udp_input(struct mbuf *m, int iphlen)
+ 			 * (No need to send an ICMP Port Unreachable
+ 			 * for a broadcast or multicast datgram.)
+ 			 */
++			if (udp_dhcp_trace != 0 && ntohs(uh->uh_dport) == 68) {
++				printf("udp: nobody is bound to port 68; the DHCP answer is dropped\n");
++			}
+ 			udpstat.udps_noportbcast++;
+ 			IF_UDP_STATINC(ifp, port_unreach);
+ 			goto bad;
