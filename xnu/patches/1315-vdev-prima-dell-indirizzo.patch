@@ -1,0 +1,55 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 06d08bb..1efb24c 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3227,9 +3227,17 @@ wifi_peer_authorize(const uint8_t *mac)
+ 	memset(m, 0, sizeof(m));
+ 	w[0] = 0x6004;                                                  /* WMI_PEER_SET_PARAM_CMDID */
+ 	w[1] = (0x064u << 16) | 20u;                                    /* 24 bytes with the header */
+-	memcpy(&w[2], mac, 4);
+-	memcpy(&w[3], mac + 4, 2);
+-	w[4] = 0;                                                       /* vdev_id */
++	/*
++	 * The vdev comes first and the address after it — wmi_peer_set_param_cmd is tlv_header, vdev_id,
++	 * peer_macaddr, param_id, param_value, not the other way round. k156 had them swapped, so the
++	 * firmware read the first four bytes of the access point's address as a vdev number, 0xa1311310,
++	 * and asserted on the bound check that the disassembly of 0x1008758 shows plainly: an index no
++	 * greater than seventeen and smaller than the configured count. The install key command next door
++	 * has the same shape and was written correctly, which is why it was the one that survived.
++	 */
++	w[2] = 0;                                                       /* vdev_id */
++	memcpy(&w[3], mac, 4);
++	memcpy(&w[4], mac + 4, 2);
+ 	w[5] = 3;                                                       /* WMI_PEER_AUTHORIZE */
+ 	w[6] = 1;
+ 	printf("SWEET WMI: authorising the peer\n");
+@@ -3467,7 +3475,7 @@ wifi_join(void)
+ 	 * in exactly that window too; 1 against 2 separates the authorise from the other two, and 0
+ 	 * against 1 separates the key from the decryption.
+ 	 */
+-	uint32_t post = 1;
++	uint32_t post = 2;
+ 	(void)PE_parse_boot_argn("sweetpost", &post, sizeof(post));
+ 	if (g_hs_done && post >= 1u) {
+ 		wifi_install_key(g_bss, g_ptk + 32, 16);
+@@ -3820,11 +3828,19 @@ wifi_data_tx(const uint8_t *f, uint32_t len)
+ 	 * are exactly the two things most likely to be wrong, and the access point gives us four tries
+ 	 * at the handshake before it throws us out: one combination per retransmission.
+ 	 */
+-	uint32_t pdev = 0, lmac = 0, peerid = 0, sweep = 1;
++	uint32_t pdev = 0, lmac = 0, peerid = 0, sweep = 0;
+ 	(void)PE_parse_boot_argn("sweettclsweep", &sweep, sizeof(sweep));
+ 	(void)PE_parse_boot_argn("sweettclpdev", &pdev, sizeof(pdev));
+ 	(void)PE_parse_boot_argn("sweettcllmac", &lmac, sizeof(lmac));
+ 	(void)PE_parse_boot_argn("sweettclpeer", &peerid, sizeof(peerid));
++	/*
++	 * The sweep has done its work: in k158 every one of the four descriptors came back acknowledged,
++	 * so the shape was never the problem. What is left is the plain one — the peer named outright,
++	 * mac zero — with sweettclsweep to bring the four back if a doubt returns.
++	 */
++	if (!sweep && !peerid) {
++		peerid = g_peer_id;
++	}
+ 	if (sweep) {
+ 		/*
+ 		 * k153 tried all four of mac and pdev zero and one, and not one completion came back. So the
