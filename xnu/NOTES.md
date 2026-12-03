@@ -1034,3 +1034,83 @@ si ferma è quasi sempre un DISCOVER da 360 byte diretto a tutti, che è anche
 l'unica trama in broadcast che iOS manda. Il prossimo esperimento è lì: una
 trama di pari lunghezza verso l'access point invece che verso tutti, e vedere
 se la coda continua a correre.
+
+## k182–k192 — il Wi-Fi funziona
+
+Quattro difetti, uno dietro l'altro, e alla fine Safari naviga.
+
+**1. La corsa sulla finestra dei registri** (1336). Tutto sopra 0x80000 si
+raggiunge scrivendo in 0x310c quale finestra l'apertura mostra e poi toccando
+BAR + 0x80000 + lo scostamento; senza lucchetto, due thread si intrecciano e
+l'accesso del primo finisce dove ha puntato il secondo. Dacché k165 ha dato
+alla ricezione un thread suo, il campanello della trasmissione e la lettura
+degli anelli correvano.
+
+**2. Il mio risuono del campanello** (1337, riparato in 1341). Leggeva la testa
+senza il lucchetto di chi manda e riscriveva una testa vecchia: per un anello
+sorgente portare indietro l'indice del produttore non è «suona di nuovo», è
+«dimentica l'ultima trama». k177, senza risuono, arrivava a 50 trame; k178–k181,
+con quello, a 27, 10, 1 e 1.
+
+**3. La chiave di gruppo ammazza il firmware** (1344). Nessun giro prima di
+k172 ha mai visto un SYS_ERR; tutti quelli da k172 in poi — il primo che ne
+installava una — crashano fra i 7 e i 14 secondi dopo la stretta di mano, otto
+volte su dieci. Non è il traffico: k181 è crashato a 64 s con en0 che non aveva
+ancora mandato niente. È dietro `sweetgtk` e spenta: costa broadcast e
+multicast in ricezione, e l'offerta DHCP arriva in unicast. **Resta da capire**:
+il contatore di replay del messaggio tre, che passiamo a zero, e i due campi di
+gruppo in fondo alla struttura di installazione.
+
+**4. La trama ricevuta comincia a 384, non a 264** (1345). Questo era il muro.
+264 era stato letto da una trama EAPOL il cui ethertype stava a 294, e per tre
+settimane ogni trama è stata letta lì. Il dump di un buffer intero (k186) dice
+cosa c'è davvero:
+
+	+264: 08 42 ... [CCMP] aa aa 03 ... 45 00 01 48     ← 120 byte, poi finisce
+	+384: 08 42 ... aa aa 03 00 00 00 08 00 45 00 01 48 ← la trama vera, intera
+	+680: 63 82 53 63 35 01 02 36 04 c0 a8 01 01 ...    ← il cookie e le opzioni
+
+I 120 byte a 264 sono `rx_mpdu_start.hdr_status`, la copia dell'inizio
+dell'MPDU che l'hardware mette dentro il descrittore, e in ath11k
+`DP_RX_HDR_STATUS_LEN` è 120 esatti. Tutto quel che era strano discende da lì:
+le risposte DHCP con la coda piena di zeri (oltre il 120° byte copiavamo gli
+avanzi del descrittore e poi i campi `sname` e `file`, vuoti, della seconda
+copia), il cookie magico assente a 236, quindi nessun tipo di messaggio, quindi
+non un DHCPOFFER e iOS che lo buttava — correttamente. E «il messaggio tre
+compare due volte, la prima tagliata a 120 byte» era la stessa cosa vista
+dall'altra parte. Anche «il CCMP resta dopo la decifratura» era sbagliato:
+resta nella copia dentro il descrittore, non nella trama.
+
+**5. La perdita dei buffer di ricezione** (1346) e **la loro moltiplicazione**
+(1349). La lista dei buffer che hanno finito il giro era lunga 256 contro una
+riserva di 2048: sotto carico un solo passaggio del lettore ne libera molti di
+più, e ogni buffer oltre il tetto veniva letto, consegnato e poi non rimesso.
+k188 ha smesso di ricevere al 116° secondo con la trasmissione ancora perfetta.
+Ma togliere il tetto ha scoperto quel per cui stava: un buffer può finire in
+lista due volte, e due volte in lista vuol dire due volte postato, quattro
+volte restituito — k191 si è moltiplicato fino a 283.862 trame «ricevute» e 363
+megabyte in 147 secondi, tutti gli stessi pochi buffer (il 1057 letto 488
+volte). Ora c'è un byte per buffer che dice chi lo tiene.
+
+**k192**, con tutto questo dentro:
+
+	[235.625] net: so far 15609 frames sent (1.545.973 bytes),
+	                      19742 received (17.721.750 bytes); dropped: 0 out, 0 in
+
+Zero scartate, zero crash, zero buffer persi, e google.com e
+tgcom24.mediaset.it caricati in Safari con le immagini.
+
+### Cosa manca
+
+- **La chiave di gruppo**, spenta perché ammazza il firmware: senza di lei non
+  si riceve broadcast né multicast (quindi niente mDNS, AirDrop, Bonjour).
+- **La scansione a caldo e il riaggancio**: `sta_scan` non fa nulla e serve i
+  risultati della scansione di avvio, `sta_leave` risponde ENOTSUP. Spegnere e
+  riaccendere il Wi-Fi dalle impostazioni lascia la rete fuori dalla lista
+  finché non si riavvia il kernel.
+- **`wbm_rel` non è mai stato toccato**: l'anello con cui il software
+  restituisce al WBM i descrittori di collegamento. Non è la causa dei crash
+  (k190 con ottomila descrittori è morto come k189 con mille) ma resta un
+  difetto vero.
+- **Qualche duplicato in ricezione sopravvive**: la guardia li rifiuta, ma
+  arrivano ancora. Vale la pena capire da dove.
