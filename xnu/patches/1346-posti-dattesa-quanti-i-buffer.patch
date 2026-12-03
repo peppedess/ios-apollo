@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index f8d742e..6354a1f 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3895,7 +3895,21 @@ dp_ring_init(struct dp_ring *r)
+ #define LMAC_RX_BUFS    480u            /* posted at once; the ring holds 512 entries */
+ #define LMAC_RX_POOL    2048u           /* and this many exist to post over time */
+ #define LMAC_RX_BUFSZ   2048u
+-#define LMAC_RX_FREE    256u            /* buffers read out and waiting to be posted again */
++/*
++ * As many waiting places as there are buffers, so that none can be lost.
++ *
++ * It was 256, and under real traffic that is a leak. One pass of the reader empties whatever the
++ * hardware has put in the receive rings since the last look, and in k188 -- ten and a half megabytes
++ * from Apple over QUIC, in about ten seconds -- a pass brought in far more than two hundred and
++ * fifty-six frames. Every buffer past that was read, handed up, and then quietly not put back,
++ * because the list it goes back through was full. Two thousand and forty-eight buffers lost that way
++ * in a hundred and twenty seconds is the whole pool, and the radio goes deaf with the transmit side
++ * still working perfectly: k188 stopped receiving at a hundred and sixteen seconds and sent happily
++ * for another two minutes.
++ *
++ * The list costs four bytes an entry. There is no reason for it to be smaller than the pool.
++ */
++#define LMAC_RX_FREE    LMAC_RX_POOL    /* buffers read out and waiting to be posted again */
+ 
+ /*
+  * Read the receive rings.
+@@ -4774,6 +4788,12 @@ dp_rx_poll(void)
+ 				/* and the buffer goes back to be posted again */
+ 				if (cookie < LMAC_RX_POOL && g_rx_free_n < LMAC_RX_FREE) {
+ 					g_rx_free[g_rx_free_n++] = cookie;
++				} else if (cookie < LMAC_RX_POOL) {
++					static uint32_t lost;
++					if (lost++ < 8u) {
++						printf("SWEET DP: buffer %u has nowhere to wait (%u already waiting): "
++						    "it is lost\n", cookie, g_rx_free_n);
++					}
+ 				}
+ 			}
+ 			g_reo_tp[i] += r->esz;
+@@ -4783,6 +4803,12 @@ dp_rx_poll(void)
+ 		}
+ 		win_wr(r->r2 + 4, g_reo_tp[i]);
+ 	}
++	/*
++	 * And straight back out again. Posting at the top of the next pass means the buffers just read
++	 * sit idle for however long the thread sleeps -- two milliseconds when there is traffic, ten when
++	 * there is not -- and under a burst the hardware can run through everything it has in that time.
++	 */
++	dp_refill();
+ }
+ 
+ static void
