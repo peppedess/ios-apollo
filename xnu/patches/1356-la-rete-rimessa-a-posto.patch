@@ -1,0 +1,147 @@
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index 8f76f61..fc03127 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -26,6 +26,8 @@
+ #include <sys/systm.h>
+ 
+ extern kern_return_t thread_terminate(thread_t thread);
++extern void IOSleep(unsigned int milliseconds);
++extern void thread_set_thread_name(thread_t thread, const char *name);
+ extern void MiniIONetworkStackStart(void);      /* iokit/Kernel/arm/MiniIONetworkStack.cpp */
+ 
+ #ifdef ARM64_BOARD_CONFIG_SWEET
+@@ -46,6 +48,25 @@ extern void (*apollo_wifi_lost_hook)(void);
+ 
+ static struct redwood_sta_bss sta_joined_bss;
+ static bool sta_joined_for_wifid;         /* the association is wifid's own, not the boot path's */
++
++/*
++ * The network to put back, and the thread that puts it back.
++ *
++ * iOS does not reconnect by itself here. k199 shows why one might think it should: the radio comes
++ * back on, wifid asks for a scan, gets the list with the network in it -- and then scans again every
++ * five seconds for ever without asking to join. It has the passphrase (tapping the network joins
++ * without asking for it again), so the keychain is not the problem; what it does not do is decide.
++ * Most likely its known-network list is kept per interface and it does not recognise ours.
++ *
++ * So the kernel keeps the network instead, which is what an embedded supplicant does anyway. The
++ * rule is narrow on purpose: put it back when the radio is switched off and on again, and when the
++ * link falls over by itself -- never after the user has asked to leave, which is what choosing
++ * another network and forgetting a network both look like from here.
++ */
++static struct redwood_sta_join sta_wanted;      /* the last network wifid joined, as it asked for it */
++static struct redwood_sta_join sta_resume;      /* ... kept across the Wi-Fi switch being turned off */
++static bool sta_wanted_valid, sta_resume_valid, sta_radio_on = true;
++static int sta_keeper_tries;                    /* how many more times to try putting it back */
+ static bool sta_wait_for_wifid = true;    /* report an idle radio until wifid asks to join */
+ static uint32_t sta_wait_for_wifid_arg = 1;
+ 
+@@ -63,11 +84,33 @@ static const uint16_t sta_freqs[] = {
+ static int
+ sta_power(bool on)
+ {
+-	if (!on && apollo_wifi_joined()) {
+-		printf("apollo wifi: Wi-Fi turned off: leaving the network\n");
+-		sta_joined_for_wifid = false;
+-		redwood_net_link_state(false);
+-		(void)apollo_wifi_leave_request();
++	sta_radio_on = on;
++	if (!on) {
++		/*
++		 * Put the network aside before the DISASSOCIATE that follows the switch being turned
++		 * off takes it away: that one is indistinguishable from the user choosing another
++		 * network, so sta_leave clears what it is told to clear and this keeps a copy.
++		 */
++		if (sta_wanted_valid) {
++			sta_resume = sta_wanted;
++			sta_resume_valid = true;
++		}
++		sta_keeper_tries = 0;
++		if (apollo_wifi_joined()) {
++			printf("apollo wifi: Wi-Fi turned off: leaving the network\n");
++			sta_joined_for_wifid = false;
++			redwood_net_link_state(false);
++			(void)apollo_wifi_leave_request();
++		}
++		return 0;
++	}
++	if (sta_resume_valid) {
++		printf("apollo wifi: Wi-Fi turned back on: putting \"%.*s\" back\n",
++		    sta_resume.ssid_length, (const char *)sta_resume.ssid);
++		sta_wanted = sta_resume;
++		sta_wanted_valid = true;
++		sta_resume_valid = false;
++		sta_keeper_tries = 6;                   /* a minute of trying, then leave it alone */
+ 	}
+ 	return 0;
+ }
+@@ -182,6 +225,9 @@ sta_join(const struct redwood_sta_join *what)
+ 		return rc;
+ 	}
+ 	printf("apollo wifi: joined \"%.*s\"\n", what->ssid_length, (const char *)what->ssid);
++	sta_wanted = *what;                             /* this is the one to put back, if it falls */
++	sta_wanted_valid = true;
++	sta_keeper_tries = 0;
+ 	sta_joined_for_wifid = true;
+ 	redwood_net_link_state(true);
+ 	return 0;
+@@ -199,6 +245,8 @@ sta_leave(void)
+ 	int rc;
+ 
+ 	printf("apollo wifi: wifid asks to leave the network\n");
++	sta_keeper_tries = 0;                           /* asked for: do not put anything back */
++	sta_wanted_valid = false;
+ 	sta_joined_for_wifid = false;
+ 	redwood_net_link_state(false);
+ 	rc = apollo_wifi_leave_request();
+@@ -220,10 +268,36 @@ sta_leave(void)
+ static void
+ sta_lost(void)
+ {
+-	printf("apollo wifi: the link is gone; telling iOS so that it asks again\n");
++	printf("apollo wifi: the link is gone; telling iOS, and putting it back ourselves\n");
+ 	sta_joined_for_wifid = false;
+ 	redwood_net_link_state(false);
+ 	redwood_sta_lost(ECONNRESET);
++	if (sta_wanted_valid) {
++		sta_keeper_tries = 12;                  /* two minutes: long enough for a router to boot */
++	}
++}
++
++/*
++ * And the thread that does it. It asks the station layer, exactly as wifid would, and the station
++ * layer calls sta_join on its own thread: nothing here drives the radio.
++ */
++static void
++sta_keeps(__unused void *arg, __unused wait_result_t wr)
++{
++	for (;;) {
++		IOSleep(2000);
++		if (sta_keeper_tries <= 0 || !sta_wanted_valid || !sta_radio_on) {
++			continue;
++		}
++		if (apollo_wifi_joined() || redwood_sta_busy()) {
++			continue;
++		}
++		sta_keeper_tries--;
++		printf("apollo wifi: putting \"%.*s\" back (%d more tries)\n", sta_wanted.ssid_length,
++		    (const char *)sta_wanted.ssid, sta_keeper_tries);
++		(void)redwood_sta_ask_join(&sta_wanted);
++		IOSleep(10000);                         /* a join takes ten seconds; do not pile them up */
++	}
+ }
+ 
+ static void
+@@ -327,6 +401,11 @@ sta_bring_up(__unused void *arg, __unused wait_result_t wr)
+ 	memcpy(sta_ops.address, sta_link.address, 6);
+ 	apollo_wifi_rx_hook = sta_rx;
+ 	apollo_wifi_lost_hook = sta_lost;
++	thread_t keeper;
++	if (kernel_thread_start(sta_keeps, NULL, &keeper) == KERN_SUCCESS) {
++		thread_set_thread_name(keeper, "wifi-keeper");
++		thread_deallocate(keeper);
++	}
+ 	if (redwood_net_attach(&sta_link)) {
+ 		/*
+ 		 * And only now the stand-in that configd's interface namer waits for.
