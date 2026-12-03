@@ -1,0 +1,388 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 9dee9da..4ef9a29 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -811,6 +811,7 @@ fwlog_wanted(void)
+  * we have already named and print each one once.
+  */
+ #define WIFI_MAX_NETS   24u
++#define WIFI_SSID_MAX   32u
+ static uint8_t g_nets[WIFI_MAX_NETS][6];
+ static char g_net_ssid[WIFI_MAX_NETS][33];
+ static uint8_t g_net_chan[WIFI_MAX_NETS];
+@@ -2056,7 +2057,8 @@ ce_poll(void)
+  * empty]. single_pdev_only, so no hw-mode TLV. The answer is WMI_READY (event 2) with the adapter's MAC address.
+  */
+ static int wifi_wait(volatile int *flag, int timeout_ms, const char *what);
+-static void wifi_join(void);
++static void wifi_join(const char *want, const uint8_t *pmk);
++static void wifi_hand_to_en0(void);
+ static void wifi_vdev_param(uint32_t id, uint32_t value);
+ struct vdev_start_variant {
+ 	const char *what;
+@@ -2064,7 +2066,26 @@ struct vdev_start_variant {
+ 	uint32_t freq;                                                  /* 0: whatever the scan found */
+ };
+ static void wifi_vdev_start(uint32_t freq, const struct vdev_start_variant *v);
+-#define WIFI_TARGET_SSID "TISCALI-A14FBF"       /* the network this work is tested against */
++#define WIFI_TARGET_SSID "TISCALI-A14FBF"       /* the network the boot path joins by itself */
++
++/*
++ * What wifid asked for, and what came of it.
++ *
++ * Until now the network's name and its passphrase were compiled into the kernel: the phone could join
++ * one network, and the passphrase was in every image we built, which is reason enough on its own.
++ * wifid has had the real credential all along -- redwood_apple80211.c already pulls it out of the
++ * ASSOCIATE request, as a passphrase typed into Settings (cipher 10) or as the key itself (cipher 6)
++ * -- and what was missing was somewhere to put it and somebody to act on it.
++ *
++ * The station layer writes the request here and waits; the driver's own thread, which is the only one
++ * allowed to drive the firmware, picks it up and answers. g_join_want is the handshake between the
++ * two: 1 means there is something to do, 0 means it is done and g_join_result says how it went.
++ */
++static volatile int g_join_want, g_join_done;
++static int g_rx_thread_running;
++static int g_join_result;
++static char g_join_ssid[WIFI_SSID_MAX + 1];
++static uint8_t g_join_pmk[32];
+ static void dp_lmac_rings(void);
+ 
+ /*
+@@ -2194,10 +2215,10 @@ void (*apollo_wifi_ready_hook)(void);
+ static uint32_t g_hs_try;
+ 
+ static void
+-wifi_pmk(const char *ssid)
++wifi_pmk(const char *ssid, const char *pass)
+ {
+ 	uint64_t t0 = mach_absolute_time();
+-	pbkdf2_sha1(WIFI_TARGET_PSK, ssid, 4096, g_pmk, sizeof(g_pmk));
++	pbkdf2_sha1(pass, ssid, 4096, g_pmk, sizeof(g_pmk));
+ 	g_pmk_ready = 1;
+ 	uint64_t t1 = mach_absolute_time();
+ 	printf("SWEET WPA: pairwise master key for \"%s\": %02x %02x %02x %02x %02x %02x %02x %02x (%llu ticks)\n",
+@@ -2637,10 +2658,21 @@ wifi_scan(void)
+ 			}
+ 		}
+ 	}
+-	uint32_t join = 0;
++	/*
++	 * 1: join by ourselves, with the name and passphrase compiled in, as every run up to k192 did.
++	 * 2: do not join. Hand en0 to iOS straight after the scan and wait for wifid to ask for a
++	 *    network by name, with the key the user typed. That is the only way the phone can join
++	 *    anything but one hard-coded network, and the only way an image of this kernel can be given
++	 *    to anybody, since the passphrase is in the source and therefore in the binary.
++	 * 0: neither.
++	 */
++	uint32_t join = 2;
+ 	(void)PE_parse_boot_argn("sweetjoin", &join, sizeof(join));
+-	if (join && g_nnets) {
+-		wifi_join();
++	if (join == 1u && g_nnets) {
++		wifi_join(WIFI_TARGET_SSID, NULL);
++	} else if (join >= 2u) {
++		printf("SWEET WIFI: waiting for wifid to ask for a network\n");
++		wifi_hand_to_en0();
+ 	}
+ 	/*
+ 	 * Twenty seconds at the end, but only when we are reading the firmware's own log: it ships that
+@@ -2654,6 +2686,28 @@ wifi_scan(void)
+ 		tail = fwlog ? 20000u : 2000u;
+ 	}
+ 	volatile int never = 0;
++	if (join >= 2u) {
++		/*
++		 * And then this thread stays, because it is the only one that may talk to the firmware.
++		 * It drains the event rings and serves whatever wifid asks for, one request at a time.
++		 */
++		for (;;) {
++			if (g_join_want) {
++				printf("SWEET WIFI: wifid asks for \"%s\"\n", g_join_ssid);
++				g_hs_done = 0;
++				g_join_result = 0;
++				wifi_join(g_join_ssid, g_join_pmk);
++				if (g_join_result == 0 && !g_hs_done) {
++					g_join_result = ETIMEDOUT;
++				}
++				printf("SWEET WIFI: \"%s\": %s\n", g_join_ssid,
++				    g_join_result == 0 ? "joined" : "no");
++				g_join_want = 0;
++				g_join_done = 1;
++			}
++			(void)wifi_wait(&never, 200, NULL);
++		}
++	}
+ 	(void)wifi_wait(&never, (int)tail, "at the end of the Wi-Fi work");
+ }
+ 
+@@ -3334,7 +3388,14 @@ apollo_wifi_heard(unsigned index, struct redwood_sta_bss *bss)
+ 	 * hand to configd. The radio is encrypted either way; what iOS is told about it is a separate
+ 	 * question, and told that the network is open it has nothing left to ask for.
+ 	 */
+-	uint32_t open = 1;
++	/*
++	 * 0 now, not 1. Telling iOS that every network is open was what made it hand a network it had
++	 * never authenticated to configd, back when the kernel held the only passphrase there was. Now
++	 * that wifid can be asked for the key, iOS needs to see the network for what it is -- otherwise
++	 * it never asks the user for a password, and there is no key to join anything new with.
++	 * sweeten0open=1 goes back to the old pretence, together with sweetjoin=1.
++	 */
++	uint32_t open = 0;
+ 	(void)PE_parse_boot_argn("sweeten0open", &open, sizeof(open));
+ 	if (!open && g_net_rsn_len[index] && g_net_rsn_len[index] <= sizeof(bss->elements)) {
+ 		memcpy(bss->elements, g_net_rsn[index], g_net_rsn_len[index]);
+@@ -3536,8 +3597,84 @@ wifi_peer_authorize(const uint8_t *mac)
+ 	(void)wifi_wait(&settled, 300, "after authorising the peer");
+ }
+ 
++/*
++ * The radio handed to iOS: the thread that keeps reading the rings, and en0 attached on top of it.
++ *
++ * Once, and from whichever path gets there first. Under sweetjoin=1 that is the end of the boot
++ * join, as it has always been; under sweetjoin=2 it is straight after the scan, with no association
++ * at all, so that wifid has an interface and a list of networks to offer and can ask for one by name.
++ */
+ static void
+-wifi_join(void)
++wifi_hand_to_en0(void)
++{
++	static int done;
++
++	if (done) {
++		return;
++	}
++	done = 1;
++	thread_t rxt;
++	if (kernel_thread_start(dp_rx_thread, NULL, &rxt) == KERN_SUCCESS) {
++		g_rx_thread_running = 1;
++		thread_deallocate(rxt);
++	}
++	if (apollo_wifi_ready_hook) {
++		printf("SWEET WIFI: handing the link to en0\n");
++		apollo_wifi_ready_hook();
++	}
++}
++
++/*
++ * A network asked for by name, from the station layer, with the key wifid got from the user.
++ *
++ * Called on whatever thread wifid's ioctl came in on, and it does not drive the firmware itself:
++ * that is the Wi-Fi thread's job and nobody else's. It leaves the request and waits for the answer.
++ */
++int apollo_wifi_join_request(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *pmk,
++    const uint8_t *pass, uint8_t pass_len);
++int
++apollo_wifi_join_request(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *pmk,
++    const uint8_t *pass, uint8_t pass_len)
++{
++	if (ssid_len == 0u || ssid_len > WIFI_SSID_MAX) {
++		return EINVAL;
++	}
++	if (g_join_want) {
++		return EBUSY;
++	}
++	memset(g_join_ssid, 0, sizeof(g_join_ssid));
++	memcpy(g_join_ssid, ssid, ssid_len);
++	if (pmk != NULL) {
++		memcpy(g_join_pmk, pmk, sizeof(g_join_pmk));
++	} else if (pass != NULL && pass_len > 0u && pass_len < 64u) {
++		/*
++		 * The passphrase as typed, which has to become the key the same way it would anywhere
++		 * else: four thousand and ninety-six rounds of HMAC-SHA-1 with the network's name as the
++		 * salt. It costs a few hundred milliseconds and this is the one place with a thread to
++		 * spend them on.
++		 */
++		char p[64];
++		memcpy(p, pass, pass_len);
++		p[pass_len] = 0;
++		printf("SWEET WPA: making the key from the passphrase wifid gave for \"%s\"\n", g_join_ssid);
++		pbkdf2_sha1(p, g_join_ssid, 4096, g_join_pmk, sizeof(g_join_pmk));
++	} else {
++		return EINVAL;
++	}
++	g_join_done = 0;
++	g_join_result = 0;
++	g_join_want = 1;
++	for (int ms = 0; ms < 30000 && !g_join_done; ms += 50) {
++		pc_msleep(50);
++	}
++	if (!g_join_done) {
++		return ETIMEDOUT;
++	}
++	return g_join_result;
++}
++
++static void
++wifi_join(const char *want, const uint8_t *pmk)
+ {
+ 	/*
+ 	 * Pick the loudest network that is not a Wi-Fi Direct group. DIRECT- names belong to a phone or a PC
+@@ -3563,7 +3700,7 @@ wifi_join(void)
+ 	 * it wins outright.
+ 	 */
+ 	for (uint32_t i = 0; i < g_nnets; i++) {
+-		if (strncmp(g_net_ssid[i], WIFI_TARGET_SSID, sizeof(WIFI_TARGET_SSID)) == 0) {
++		if (strncmp(g_net_ssid[i], want, WIFI_SSID_MAX) == 0) {
+ 			best = i;
+ 			printf("SWEET WIFI: the network we came for is here: %s at %d dBm\n",
+ 			    g_net_ssid[i], g_net_rssi[i]);
+@@ -3572,6 +3709,17 @@ wifi_join(void)
+ 	}
+ 	if (best == WIFI_MAX_NETS) {
+ 		printf("SWEET WIFI: nothing to join\n");
++		g_join_result = ENOENT;
++		return;
++	}
++	if (pmk == NULL && strncmp(g_net_ssid[best], want, WIFI_SSID_MAX) != 0) {
++		/*
++		 * Only the boot path settles for the loudest thing in the room. A name that came from
++		 * wifid came with a password for that name, and joining something else with it is not a
++		 * fallback, it is a wrong answer.
++		 */
++		printf("SWEET WIFI: \"%s\" is not on the air\n", want);
++		g_join_result = ENOENT;
+ 		return;
+ 	}
+ 	uint32_t freq = 2412u + 5u * (g_net_chan[best] - 1u);
+@@ -3584,7 +3732,15 @@ wifi_join(void)
+ 	 * thousand hashes, which is worth timing once. The first eight bytes are printed so the value
+ 	 * can be checked against the same computation done anywhere else.
+ 	 */
+-	wifi_pmk(g_net_ssid[best]);
++	if (pmk != NULL) {
++		memcpy(g_pmk, pmk, sizeof(g_pmk));
++		g_pmk_ready = 1;
++		printf("SWEET WPA: pairwise master key from wifid for \"%s\": "
++		    "%02x %02x %02x %02x %02x %02x %02x %02x\n", g_net_ssid[best],
++		    g_pmk[0], g_pmk[1], g_pmk[2], g_pmk[3], g_pmk[4], g_pmk[5], g_pmk[6], g_pmk[7]);
++	} else {
++		wifi_pmk(g_net_ssid[best], WIFI_TARGET_PSK);
++	}
+ 	/*
+ 	 * Let the scan finish settling first. k103 sent the vdev start one millisecond after the completion
+ 	 * event, while the firmware was still putting the scan away.
+@@ -3775,19 +3931,11 @@ wifi_join(void)
+ 		wifi_peer_authorize(g_bss);
+ 	}
+ 	/*
+-	 * And now iOS can have it. The station layer attaches en0 on a thread of its own; from here on
+-	 * the frames that arrive go up to it, and configd does the asking — which needs somebody to keep
+-	 * reading the rings long after this function has returned.
++	 * And now iOS can have it, if it has not had it already: under sweetjoin=2 en0 went up after the
++	 * scan and this join is one wifid asked for, so there is nothing left to hand over.
+ 	 */
+ 	if (g_hs_done && post >= 2u) {
+-		thread_t rxt;
+-		if (kernel_thread_start(dp_rx_thread, NULL, &rxt) == KERN_SUCCESS) {
+-			thread_deallocate(rxt);
+-		}
+-	}
+-	if (g_hs_done && post >= 2u && apollo_wifi_ready_hook) {
+-		printf("SWEET WIFI: handing the link to en0\n");
+-		apollo_wifi_ready_hook();
++		wifi_hand_to_en0();
+ 	}
+ 	/*
+ 	 * And then something real. The dump budget goes back to zero first, so whatever comes back gets
+@@ -6415,7 +6563,15 @@ wifi_wait(volatile int *flag, int timeout_ms, const char *what)
+ 		(void)er0_poll();
+ 		(void)er1_poll();
+ 		ce_poll();
+-		dp_rx_poll();
++		/*
++		 * The data rings have one reader. Once dp_rx_thread is running it is that one, and a second
++		 * poller here would race it for the same entries; the event rings above are nobody else's,
++		 * so those are still ours to drain. What the handshake waits for arrives either way, because
++		 * the frame that carries it is decoded wherever it is read.
++		 */
++		if (!g_rx_thread_running) {
++			dp_rx_poll();
++		}
+ 		if (*flag) {
+ 			return 0;
+ 		}
+@@ -6428,8 +6584,11 @@ wifi_wait(volatile int *flag, int timeout_ms, const char *what)
+ 		}
+ 		pc_msleep(10);
+ 	}
+-	printf("SWEET HTC: %s: nothing in %d ms (CE status heads %u %u %u, CE0 tail %u)\n", what, timeout_ms,
+-	    c_r32(CE_RDP + 4 * 81), c_r32(CE_RDP + 4 * 82), c_r32(CE_RDP + 4 * 85), c_r32(CE_RDP + 4 * 32));
++	if (what != NULL) {
++		printf("SWEET HTC: %s: nothing in %d ms (CE status heads %u %u %u, CE0 tail %u)\n", what,
++		    timeout_ms, c_r32(CE_RDP + 4 * 81), c_r32(CE_RDP + 4 * 82), c_r32(CE_RDP + 4 * 85),
++		    c_r32(CE_RDP + 4 * 32));
++	}
+ 	return -1;
+ }
+ 
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index 0cdbebe..6866683 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -38,6 +38,8 @@ extern void apollo_wifi_address(uint8_t address[6]);
+ extern bool apollo_wifi_joined(void);
+ extern bool apollo_wifi_heard(unsigned index, struct redwood_sta_bss *bss);
+ extern bool apollo_wifi_link_bss(struct redwood_sta_bss *bss);
++extern int apollo_wifi_join_request(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *pmk,
++    const uint8_t *pass, uint8_t pass_len);
+ 
+ static struct redwood_sta_bss sta_joined_bss;
+ static bool sta_wait_for_wifid = true;    /* report an idle radio until wifid asks to join */
+@@ -93,17 +95,50 @@ static bool sta_joined_for_wifid;
+ static int
+ sta_join(const struct redwood_sta_join *what)
+ {
++	static const uint8_t no_key[32];
+ 	struct redwood_sta_bss joined;
+-	if (!apollo_wifi_joined() || !apollo_wifi_link_bss(&joined)) {
+-		return ENETDOWN;
++	const uint8_t *pmk = NULL, *pass = NULL;
++	uint8_t pass_length = 0;
++	int rc;
++
++	/* already there: nothing to do but say so, which is what the boot join needs */
++	if (apollo_wifi_joined() && apollo_wifi_link_bss(&joined) &&
++	    what->ssid_length == joined.ssid_length &&
++	    memcmp(what->ssid, joined.ssid, joined.ssid_length) == 0) {
++		printf("apollo wifi: wifid asked for the network we are on; it is his now\n");
++		sta_joined_for_wifid = true;
++		redwood_net_link_state(true);
++		return 0;
+ 	}
+-	if (what->ssid_length != joined.ssid_length ||
+-	    memcmp(what->ssid, joined.ssid, joined.ssid_length) != 0) {
+-		printf("apollo wifi: asked for another network; this build is on %.*s\n",
+-		    joined.ssid_length, (const char *)joined.ssid);
++	/*
++	 * Otherwise it is a network to go and join, with the key wifid brought: the passphrase as the
++	 * user typed it into Settings, or the key itself if iOS had already made one. Which is the
++	 * whole point of this path -- until now the only passphrase the phone had was the one compiled
++	 * into the kernel, so it could join one network and no other.
++	 */
++	if (what->passphrase_length > 0 && what->passphrase_length < sizeof(what->passphrase)) {
++		pass = what->passphrase;
++		pass_length = what->passphrase_length;
++	} else if (memcmp(what->pmk, no_key, sizeof(no_key)) != 0) {
++		pmk = what->pmk;
++	} else if (what->security == REDWOOD_STA_OPEN) {
++		printf("apollo wifi: \"%.*s\" is an open network; this radio only does WPA2 so far\n",
++		    what->ssid_length, (const char *)what->ssid);
+ 		return ENOTSUP;
++	} else {
++		printf("apollo wifi: wifid asked for \"%.*s\" and brought no key\n",
++		    what->ssid_length, (const char *)what->ssid);
++		return EINVAL;
++	}
++	printf("apollo wifi: wifid asks to join \"%.*s\" with %s\n", what->ssid_length,
++	    (const char *)what->ssid, pass != NULL ? "a passphrase" : "a key");
++	rc = apollo_wifi_join_request(what->ssid, what->ssid_length, pmk, pass, pass_length);
++	if (rc != 0) {
++		printf("apollo wifi: \"%.*s\" did not join: error %d\n", what->ssid_length,
++		    (const char *)what->ssid, rc);
++		return rc;
+ 	}
+-	printf("apollo wifi: wifid asked for the network we are on; it is his now\n");
++	printf("apollo wifi: joined \"%.*s\"\n", what->ssid_length, (const char *)what->ssid);
+ 	sta_joined_for_wifid = true;
+ 	redwood_net_link_state(true);
+ 	return 0;
