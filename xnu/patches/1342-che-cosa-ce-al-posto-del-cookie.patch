@@ -1,0 +1,31 @@
+diff --git a/bsd/dev/redwood_net.c b/bsd/dev/redwood_net.c
+index cb49463..e5e58f5 100644
+--- a/bsd/dev/redwood_net.c
++++ b/bsd/dev/redwood_net.c
+@@ -181,6 +181,26 @@ trace_dhcp(const char *way, const uint8_t *frame, size_t length)
+ 	    bootp[16], bootp[17], bootp[18], bootp[19], bootp[10], bootp[11],
+ 	    frame[0], frame[1], frame[2], frame[3], frame[4], frame[5],
+ 	    frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]);
++	/*
++	 * And when the cookie is not where it belongs, what is there instead.
++	 *
++	 * k182 had the answer arrive, be turned into a broadcast and be handed to a socket on port 68 --
++	 * and iOS go on asking. "no options" says why: a BOOTP reply whose four magic bytes are not at
++	 * 236 carries no message type, so it is not a DHCPOFFER and any client throws it away. The frame
++	 * is the right length end to end (342 = 14 + the 328 the IP header declares), so what is wrong is
++	 * inside it, and these two lines say where the copy went astray.
++	 */
++	if (length >= (size_t)(bootp - frame) + 252u &&
++	    (bootp[236] != 0x63 || bootp[237] != 0x82 || bootp[238] != 0x53 || bootp[239] != 0x63)) {
++		printf("net:   no cookie at 236; %zu bytes in all, +224: "
++		    "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x "
++		    "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++		    length, bootp[224], bootp[225], bootp[226], bootp[227], bootp[228], bootp[229],
++		    bootp[230], bootp[231], bootp[232], bootp[233], bootp[234], bootp[235], bootp[236],
++		    bootp[237], bootp[238], bootp[239], bootp[240], bootp[241], bootp[242], bootp[243],
++		    bootp[244], bootp[245], bootp[246], bootp[247], bootp[248], bootp[249], bootp[250],
++		    bootp[251]);
++	}
+ }
+ 
+ /*
