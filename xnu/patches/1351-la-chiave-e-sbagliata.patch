@@ -1,0 +1,49 @@
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index 6866683..c8b042b 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -121,14 +121,22 @@ sta_join(const struct redwood_sta_join *what)
+ 		pass_length = what->passphrase_length;
+ 	} else if (memcmp(what->pmk, no_key, sizeof(no_key)) != 0) {
+ 		pmk = what->pmk;
+-	} else if (what->security == REDWOOD_STA_OPEN) {
+-		printf("apollo wifi: \"%.*s\" is an open network; this radio only does WPA2 so far\n",
+-		    what->ssid_length, (const char *)what->ssid);
+-		return ENOTSUP;
+ 	} else {
+-		printf("apollo wifi: wifid asked for \"%.*s\" and brought no key\n",
+-		    what->ssid_length, (const char *)what->ssid);
+-		return EINVAL;
++		/*
++		 * No key at all, which is what k193 got: wifid asked to join TISCALI with a key of zero
++		 * bytes and open-system authentication, although the scan result it had been handed
++		 * carried the network's twenty-two bytes of RSN. iOS has the network saved from the days
++		 * when we told it every network was open, and a known network is joined with what is
++		 * stored for it and no questions asked.
++		 *
++		 * EAUTH is the answer that breaks that loop. redwood_apple80211.c turns it into
++		 * Apple80211's result 21, "invalid PMK", and a stored credential that does not work is
++		 * exactly the thing that makes iOS stop and ask the user for the password -- which is
++		 * what we want it to do, and what it would never do while we kept saying yes.
++		 */
++		printf("apollo wifi: wifid asked for \"%.*s\" with no key; telling it the key is wrong, "
++		    "so that it asks\n", what->ssid_length, (const char *)what->ssid);
++		return EAUTH;
+ 	}
+ 	printf("apollo wifi: wifid asks to join \"%.*s\" with %s\n", what->ssid_length,
+ 	    (const char *)what->ssid, pass != NULL ? "a passphrase" : "a key");
+@@ -136,7 +144,13 @@ sta_join(const struct redwood_sta_join *what)
+ 	if (rc != 0) {
+ 		printf("apollo wifi: \"%.*s\" did not join: error %d\n", what->ssid_length,
+ 		    (const char *)what->ssid, rc);
+-		return rc;
++		/*
++		 * A handshake that never finishes is, far more often than not, a passphrase that is
++		 * wrong: the access point sends message one to anybody and stops answering when the MIC
++		 * on message two does not check out. Saying so lets iOS offer the password field again
++		 * instead of reporting a network that is simply not there.
++		 */
++		return rc == ETIMEDOUT ? EAUTH : rc;
+ 	}
+ 	printf("apollo wifi: joined \"%.*s\"\n", what->ssid_length, (const char *)what->ssid);
+ 	sta_joined_for_wifid = true;
