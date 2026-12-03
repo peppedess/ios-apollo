@@ -1,0 +1,182 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index ee7ab18..230b330 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -836,6 +836,7 @@ static uint32_t g_nnets;
+ static uint8_t g_net_gen[WIFI_MAX_NETS];
+ static uint8_t g_scan_gen = 1;
+ static volatile int g_hs_done;          /* the four-way handshake went through: there is a link */
++static volatile int g_hs_seen;          /* ... and before that, that one was begun at all */
+ static volatile int g_link_lost;        /* ... and the access point has just taken it away */
+ 
+ static uint32_t
+@@ -2682,11 +2683,35 @@ wifi_scan(void)
+ 				if (g_up) {
+ 					wifi_leave();
+ 				}
+-				g_hs_done = 0;
+-				g_join_result = 0;
+-				wifi_join(g_join_ssid, g_join_pmk);
+-				if (g_join_result == 0 && !g_hs_done) {
+-					g_join_result = ETIMEDOUT;
++				/*
++				 * Twice if need be, and nothing left standing in between. A join that
++				 * stops half way -- peer created, vdev started, no answer from the
++				 * access point -- has to be taken down before the next attempt, or the
++				 * second one creates a peer the firmware already has. That is what made
++				 * k198 associate and then hear nothing.
++				 */
++				for (uint32_t attempt = 1; attempt <= 2u; attempt++) {
++					g_hs_done = 0;
++					g_hs_seen = 0;
++					g_join_result = 0;
++					wifi_join(g_join_ssid, g_join_pmk);
++					if (g_join_result == 0 && !g_hs_done) {
++						/*
++						 * And which of the two it was. An access point that
++						 * began a handshake and stopped answering is a
++						 * passphrase that does not check out, and iOS should
++						 * ask for it again; one that never answered at all is
++						 * a network out of reach, and saying "wrong password"
++						 * about it is a lie that costs the user ten minutes.
++						 */
++						g_join_result = g_hs_seen ? EAUTH : ETIMEDOUT;
++					}
++					if (g_join_result == 0 || g_join_result == ENOENT) {
++						break;
++					}
++					printf("SWEET WIFI: \"%s\" did not come up; starting over\n",
++					    g_join_ssid);
++					wifi_leave();
+ 				}
+ 				printf("SWEET WIFI: \"%s\": %s\n", g_join_ssid,
+ 				    g_join_result == 0 ? "joined" : "no");
+@@ -3885,6 +3910,7 @@ wifi_leave(void)
+ 	memset(g_replay, 0, sizeof(g_replay));
+ 	g_ptk_ready = 0;
+ 	g_pmk_ready = 0;
++	g_hs_seen = 0;
+ 	g_htc.auth_resp = 0;
+ 	g_htc.assoc_resp = 0;
+ 	g_htc.auth_status = 0;
+@@ -3986,7 +4012,7 @@ apollo_wifi_join_request(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *p
+ 	} else {
+ 		return EINVAL;
+ 	}
+-	return wifi_request(WIFI_REQ_JOIN, 30000);
++	return wifi_request(WIFI_REQ_JOIN, 60000);
+ }
+ 
+ /*
+@@ -4103,6 +4129,16 @@ wifi_join(const char *want, const uint8_t *pmk)
+ 	 * the peer exists, and in a moment the vdev will have been started.
+ 	 */
+ 	g_up = 1;
++	/*
++	 * And its address, here rather than down at the association request where it used to be set.
++	 *
++	 * k198 showed what that cost. A join that failed at the authentication left a peer behind with
++	 * g_bss still zero, so the sgancio that followed sent PEER_DELETE for 00:00:00:00:00:00 and the
++	 * real peer stayed in the firmware; the next join created the same address a second time, and
++	 * from then on the station transmitted and heard nothing back. g_bss is what the teardown
++	 * deletes, so it has to be right from the moment there is something to delete.
++	 */
++	memcpy(g_bss, g_nets[best], 6);
+ 	wifi_peer_create(g_nets[best]);
+ 	wifi_peer_setup(g_nets[best]);
+ 	/*
+@@ -4132,10 +4168,26 @@ wifi_join(const char *want, const uint8_t *pmk)
+ 	frame[o + 0] = 0; frame[o + 1] = 0;                             /* open system */
+ 	frame[o + 2] = 1; frame[o + 3] = 0;                             /* transaction sequence 1 */
+ 	frame[o + 4] = 0; frame[o + 5] = 0;                             /* status */
++	/*
++	 * Three times, not once.
++	 *
++	 * k198's reconnection failed on exactly this: one authentication frame went out at -78 dBm, the
++	 * answer never came, and the join was declared lost -- which iOS showed as a wrong password.
++	 * A management frame is a single unacknowledged transmission and losing one is ordinary; every
++	 * supplicant in the world sends it again. mac80211 allows three attempts and so do we.
++	 */
+ 	g_htc.auth_resp = 0;
+-	wifi_mgmt_tx(frame, o + 6, freq);
+-	if (wifi_wait(&g_htc.auth_resp, 3000, "authentication") != 0) {
+-		printf("SWEET WIFI: no authentication response\n");
++	for (uint32_t attempt = 1; attempt <= 3u; attempt++) {
++		if (attempt > 1u) {
++			printf("SWEET WIFI: no authentication response, asking again (%u of 3)\n", attempt);
++		}
++		wifi_mgmt_tx(frame, o + 6, freq);
++		if (wifi_wait(&g_htc.auth_resp, 2000, NULL) == 0) {
++			break;
++		}
++	}
++	if (!g_htc.auth_resp) {
++		printf("SWEET WIFI: no authentication response after three tries\n");
+ 		return;
+ 	}
+ 	if (g_htc.auth_status != 0) {
+@@ -4222,17 +4274,24 @@ wifi_join(const char *want, const uint8_t *pmk)
+ 		memcpy(a + o, rsn, rsnlen);
+ 		o += rsnlen;
+ 	}
+-	/* the handshake that follows needs both of these, and neither is reachable from where it runs */
+-	memcpy(g_bss, g_nets[best], 6);
++	/* the handshake that follows needs this, and it is not reachable from where it runs */
+ 	if (rsnlen && rsnlen <= sizeof(g_rsn_ie)) {
+ 		memcpy(g_rsn_ie, rsn, rsnlen);
+ 		g_rsn_ie_len = (uint8_t)rsnlen;
+ 	}
+ 	printf("SWEET WIFI: association request, %u bytes, RSN %u bytes\n", o, rsnlen);
+ 	g_htc.assoc_resp = 0;
+-	wifi_mgmt_tx(a, o, freq);
+-	if (wifi_wait(&g_htc.assoc_resp, 3000, "association") != 0) {
+-		printf("SWEET WIFI: no association response\n");
++	for (uint32_t attempt = 1; attempt <= 3u; attempt++) {                      /* and the same here */
++		if (attempt > 1u) {
++			printf("SWEET WIFI: no association response, asking again (%u of 3)\n", attempt);
++		}
++		wifi_mgmt_tx(a, o, freq);
++		if (wifi_wait(&g_htc.assoc_resp, 2000, NULL) == 0) {
++			break;
++		}
++	}
++	if (!g_htc.assoc_resp) {
++		printf("SWEET WIFI: no association response after three tries\n");
+ 		return;
+ 	}
+ 	if (g_htc.assoc_status != 0) {
+@@ -5014,6 +5073,7 @@ wpa_eapol_rx(const volatile uint8_t *p, uint32_t len)
+ 		g_replay[i] = k[5 + i];
+ 	}
+ 	if (!mic && ack) {
++		g_hs_seen = 1;                                          /* the access point started a handshake */
+ 		if (!g_pmk_ready) {
+ 			printf("SWEET WPA: message one with no master key\n");
+ 			return;
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index 642d1e7..8f76f61 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -169,12 +169,17 @@ sta_join(const struct redwood_sta_join *what)
+ 		printf("apollo wifi: \"%.*s\" did not join: error %d\n", what->ssid_length,
+ 		    (const char *)what->ssid, rc);
+ 		/*
+-		 * A handshake that never finishes is, far more often than not, a passphrase that is
+-		 * wrong: the access point sends message one to anybody and stops answering when the MIC
+-		 * on message two does not check out. Saying so lets iOS offer the password field again
+-		 * instead of reporting a network that is simply not there.
++		 * And whatever the radio said, unchanged.
++		 *
++		 * A timeout used to be turned into EAUTH here, so that iOS would offer the password
++		 * field again: a handshake that never finishes is usually a wrong passphrase, since the
++		 * access point sends message one to anybody and stops answering when the MIC on message
++		 * two does not check out. The radio now tells the two apart itself -- EAUTH when a
++		 * handshake was begun and not finished, ETIMEDOUT when nothing ever answered -- and
++		 * k198 showed what the blanket conversion costs: one authentication frame lost at
++		 * -78 dBm, and iOS telling Giuseppe his password was wrong.
+ 		 */
+-		return rc == ETIMEDOUT ? EAUTH : rc;
++		return rc;
+ 	}
+ 	printf("apollo wifi: joined \"%.*s\"\n", what->ssid_length, (const char *)what->ssid);
+ 	sta_joined_for_wifid = true;
