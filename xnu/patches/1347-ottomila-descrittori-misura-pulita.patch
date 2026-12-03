@@ -1,0 +1,28 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 6354a1f..8bdb79d 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3820,12 +3820,18 @@ wifi_join(void)
+  * frames, or fourteen, or fifty, depending on what has come in meanwhile, and no amount of ringing
+  * the doorbell moves it.
+  *
+- * The measurement said no. k180 ran with sixteen thousand and stopped after one frame instead of
+- * eleven -- worse, not sixteen times better -- so the idle list is not the thing that empties, and a
+- * bigger one upsets something else besides. Back to a thousand; sweetdplinks still overrides it, and
+- * what the census found about wbm_rel is still true and still worth repairing, but it is not this.
++ * k180 said no -- sixteen thousand and it stopped after one frame instead of eleven -- but k180 is
++ * not evidence: it ran with the doorbell being re-rung from a head read without the sender's lock,
++ * which 1341 found and which took the producer index backwards. And what it was measuring was not a
++ * stall at all but the firmware dying, which 1344 traced to the group key.
++ *
++ * So, measured again, with both of those out of the way: eight thousand against a thousand. If the
++ * SYS_ERR under load moves out in proportion, the idle list is what empties -- every frame in either
++ * direction takes a link descriptor, wbm_rel is the ring through which the software hands them back,
++ * and the census taken at the moment of the crash says it has never been touched. Handing them back
++ * is then the repair; this is only the measurement. sweetdplinks overrides it.
+  */
+-#define DP_LINK_DESCS           1024u
++#define DP_LINK_DESCS           8192u
+ #define DP_LINK_DESC_SIZE       128u
+ #define DP_LINK_BLOCK           (DP_LINK_DESCS * DP_LINK_DESC_SIZE + DP_LINK_DESC_SIZE)
+ #define DP_ID_WBM_IDLE          104u
