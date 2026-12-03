@@ -55,8 +55,11 @@ riaggancio dopo l'interruttore del Wi-Fi funziona. Resta da provare col router s
 era il materiale della chiave letto dal messaggio tre all'offset sbagliato, riparato senza saperlo
 dal +384. Con `sweetgtk=25` (chiave messa venticinque secondi dopo l'aggancio, a DHCP finito) k202
 ha fatto novanta megabyte in dodici minuti, zero scartate, zero crash, col multicast di casa che
-arriva fino a en0. Resta da provare il broadcast in uscita (il «Renew Lease» delle Impostazioni);
-finché non è provato, resta spenta per difetto. Il testo qui sotto è la vecchia diagnosi.
+arriva fino a en0. Il broadcast in uscita invece non arriva all'access point, e dipende dai due campi in fondo al
+comando di installazione: con `is_group_key_id_valid` acceso il DHCP risponde in diciassette
+millisecondi ma il firmware crolla quattro decimi di secondo dopo (k203, k204). Quindi: campi a
+zero e chiave installata a DHCP finito è la configurazione che regge; resta spenta per difetto
+finché non si capisce cosa uccide il firmware col flag acceso. Il testo qui sotto è la vecchia diagnosi.
 ~~Spenta (`sweetgtk=0`) perché ammazza il firmware 7–14 secondi dopo
 l'installazione. Senza, non si riceve broadcast né multicast: niente mDNS/Bonjour, niente AirDrop,
 niente scoperta AirPlay, niente ARP in broadcast (oggi regge perché il router ci parla in unicast).

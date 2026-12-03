@@ -1305,3 +1305,43 @@ entrata che passa davvero.
 Resta da provare il broadcast **in uscita** con la chiave installata: la prova
 è il «Renew Lease» delle Impostazioni, che manda un DHCP in broadcast mentre la
 chiave c'è. Finché non la facciamo, `sweetgtk` resta spenta per difetto.
+
+### k203–k204 — i due campi in fondo, e il muro
+
+`wmi_vdev_install_key_cmd` finisce con `is_group_key_id_valid` e `group_key_id`,
+zero da quando il comando è stato scritto. Riempirli cambia tutto, in tutte e
+due le direzioni.
+
+**k203** (`is_group_key_id_valid=1`, `group_key_id=`l'indice vero, 2):
+
+	[67.849] net: DHCP out request REQUEST ... to ff:ff:ff:ff:ff:ff
+	[67.866] net: DHCP in  reply ACK, yiaddr 192.168.1.253
+	[68.119] SWEET MHI: *** SYS_ERR: the QCA6390 firmware crashed ***
+
+Diciassette millisecondi per la risposta, dove k201 con gli stessi campi a zero
+ne aveva mandate tredici senza riceverne nessuna. Il broadcast in uscita
+dipende da quei campi, non c'è dubbio. E duecentocinquanta millisecondi dopo il
+firmware crolla — il primo SYS_ERR da k172.
+
+**k204** (`is_group_key_id_valid=1`, `group_key_id=0`) dice quale dei due:
+il flag. Risposta DHCP in ventotto millisecondi, crash trecentosessanta
+millisecondi dopo. L'indice non c'entra.
+
+E in tutte e due le corse compare una riga che prima non c'era mai stata:
+
+	[67.234] net: DHCP in request REQUEST, xid 8a1a085f ... from 34:1c:f0:ce:0f:da
+
+È la *nostra* richiesta che ci torna indietro: l'access point rimanda alla rete
+le trame indirizzate a un gruppo che gli arrivano da una stazione, cifrate con
+la chiave di gruppo. Quindi col flag acceso il nostro broadcast va davvero in
+onda — e qualcosa, fra il mandarlo e il riceverne l'eco, ammazza il firmware
+entro quattro decimi di secondo.
+
+Dove siamo, in due righe: **con i campi a zero** la radio è solida (k202: 90 MB
+in dodici minuti) e riceve multicast e broadcast, ma quel che mandiamo a un
+gruppo non arriva all'access point — niente ARP in broadcast, niente Bonjour in
+uscita, e il DHCP va fatto prima di installare la chiave (`sweetgtk=25`).
+**Con il flag acceso** funziona tutto e il firmware muore. Il prossimo passo è
+capire quale delle due cose lo uccide: provare a non trasmettere nulla in
+broadcast col flag acceso, e guardare il contatore di replay del messaggio tre,
+che continuiamo a passare a zero.
