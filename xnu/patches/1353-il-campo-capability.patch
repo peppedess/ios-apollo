@@ -1,0 +1,28 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 4ef9a29..be1c976 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3401,6 +3401,23 @@ apollo_wifi_heard(unsigned index, struct redwood_sta_bss *bss)
+ 		memcpy(bss->elements, g_net_rsn[index], g_net_rsn_len[index]);
+ 		bss->elements_length = g_net_rsn_len[index];
+ 	}
++	/*
++	 * And the capability field, which is where iOS actually looks.
++	 *
++	 * This was never filled -- zero from the memset at the top -- and zero means, among other
++	 * things, Privacy clear: an open network. k193 to k196 handed wifid the network's twenty-two
++	 * bytes of RSN in every scan result and it went on treating the network as open, because two
++	 * bytes earlier in the same structure we were telling it so. The password sheet said it out
++	 * loud the whole time: "Open networks provide no security and expose all network traffic."
++	 *
++	 * Bit 0 is ESS, which every infrastructure access point sets, and bit 4 is Privacy. The scan
++	 * does not keep the field the beacon carried, so it is derived from what we did keep: a
++	 * network with an RSN element is a protected one.
++	 */
++	bss->capability = 0x0001u;
++	if (bss->elements_length) {
++		bss->capability |= 0x0010u;
++	}
+ 	return true;
+ }
+ 
