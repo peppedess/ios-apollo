@@ -1,0 +1,66 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 230b330..54f8f9a 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -2149,6 +2149,7 @@ static volatile int g_req_want, g_req_done;
+ static int g_service_running;           /* the Wi-Fi thread is in the loop and serving requests */
+ static uint32_t g_ticks = 1;            /* one per turn of that loop, about five a second */
+ static uint32_t g_scan_at;              /* the turn the last scan finished on */
++static uint32_t g_gtk_at;               /* ... and the turn the group key is due on, if it is */
+ static int g_up;                        /* there is a peer and a started vdev to take down */
+ static int g_rx_thread_running;
+ static int g_join_result;
+@@ -2726,6 +2727,12 @@ wifi_scan(void)
+ 			if (what != 0) {
+ 				g_req_want = 0;
+ 				g_req_done = 1;
++			} else if (g_gtk_at != 0u && g_ticks >= g_gtk_at) {
++				g_gtk_at = 0;
++				if (g_hs_done) {
++					printf("SWEET WPA: the wait is over; the group key goes in now\n");
++					wifi_install_gtk();
++				}
+ 			} else if (g_link_lost) {
+ 				/*
+ 				 * Nobody asked: the access point sent a deauthentication or a
+@@ -3911,6 +3918,7 @@ wifi_leave(void)
+ 	g_ptk_ready = 0;
+ 	g_pmk_ready = 0;
+ 	g_hs_seen = 0;
++	g_gtk_at = 0;
+ 	g_htc.auth_resp = 0;
+ 	g_htc.assoc_resp = 0;
+ 	g_htc.auth_status = 0;
+@@ -4328,7 +4336,31 @@ wifi_join(const char *want, const uint8_t *pmk)
+ 	(void)PE_parse_boot_argn("sweetpost", &post, sizeof(post));
+ 	if (g_hs_done && post >= 1u) {
+ 		wifi_install_key(g_bss, g_ptk + 32, 16, 0, 0);
+-		wifi_install_gtk();
++		/*
++		 * The group key, now or in a moment.
++		 *
++		 * k201 settled the old question: with the frame read at +384 the key material from
++		 * message three is right, the firmware does not die any more, and the multicast of the
++		 * whole house arrives -- mDNS from the Chromecast and the Nest Hub, within a tenth of a
++		 * second of the install. What breaks instead is the DHCP: thirteen requests out, not one
++		 * answer, where k199 had its address in a second. The requests all go to the broadcast
++		 * address, and a station's frames must be encrypted with the pairwise key whatever their
++		 * destination; if the firmware starts using the group key for ours once it has one, the
++		 * access point cannot read them and drops the lot -- which is exactly what we see.
++		 *
++		 * So sweetgtk now says when: 0 never, 1 straight away as before, anything else is a
++		 * number of seconds to wait. Put the key in after the DHCP is done and we learn which
++		 * of the two it is, and if the rest keeps working we have the arrangement as well as
++		 * the answer.
++		 */
++		uint32_t gtkwhen = 0;
++		(void)PE_parse_boot_argn("sweetgtk", &gtkwhen, sizeof(gtkwhen));
++		if (gtkwhen == 1u) {
++			wifi_install_gtk();
++		} else if (gtkwhen >= 2u) {
++			g_gtk_at = g_ticks + gtkwhen * 5u;      /* the loop turns five times a second */
++			printf("SWEET WPA: the group key goes in in %u seconds\n", gtkwhen);
++		}
+ 	}
+ 	if (g_hs_done && post >= 2u) {
+ 		wifi_peer_authorize(g_bss);
