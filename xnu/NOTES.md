@@ -1170,3 +1170,68 @@ finalmente il lucchetto.
 
 Da qui il punto 1 del piano è chiuso: **nessun segreto nel sorgente, e il
 telefono aggancia qualunque rete** di cui l'utente sappia la password.
+
+## k198–k199 — sganciare, riscansionare a caldo, riagganciare (1354–1355)
+
+I punti 2, 3 e 4 del piano, che sono tre facce della stessa macchina: fino a
+qui il kernel sapeva agganciare una rete e basta. `sta_leave` rispondeva
+`ENOTSUP` e `sta_scan` serviva la lista dell'avvio, così spegnere il Wi-Fi
+dalle Impostazioni era un viaggio di sola andata e la lista delle reti era un
+fossile.
+
+**1354.** Una richiesta sola verso il filo che comanda la radio — join, leave,
+scan — invece del solo `g_join_want`. `wifi_leave()` smonta l'associazione:
+deautenticazione all'access point, `VDEV_DOWN` (0x5006, tag 0x05d),
+`VDEV_STOP` (0x5007, 0x05e), `PEER_DELETE` (0x6002, 0x062), e la memoria della
+stretta di mano azzerata. L'ordine è quello di ath11k, che su questo chip
+ferma il vdev prima di cancellare il peer perché la tabella hardware mette
+`vdev_start_delay` per il QCA6390 — lo stesso motivo per cui all'andata il
+peer viene creato prima dello start.
+
+Il comando di scansione è separato dal resto dell'avvio (pdev, lista canali,
+vdev si fanno una volta), con un limite di una scansione ogni venti secondi:
+wifid ne chiede una ogni due secondi col pannello aperto, e una stazione che
+lascia il canale di continuo perde il collegamento. Il segnale riportato è
+quello della scansione in corso e non più il più forte sentito dall'avvio.
+
+Per accorgersi che il collegamento è finito ci sono tre strade: la trama di
+deautenticazione, l'evento **0x6001** (il firmware rinuncia al peer) e il
+**0xb001 motivo 1** (beacon miss, cioè il router spento). Gli id degli eventi
+seguono lo stesso schema dei comandi — la scansione risponde su 0x3001, i
+comandi vanno 0x3001 scan, 0x4003 pdev, 0x5005 vdev, 0x6001 peer, 0x7008
+management — quindi 0x6001 nell'altro verso è `PEER_STA_KICKOUT`.
+
+**Cosa ha detto k198.** Funziona quasi tutto, e il «quasi» aveva una coda
+velenosa.
+
+	[ 79.6] sgancio: deauth, vdev down, vdev stop, peer delete, off the air
+	[ 86.4] riaccensione: scansione vera, 4 reti invece di 3 (una nuova)
+	[108.9] riaggancio: una trama di autenticazione a -78 dBm, persa, rinuncia
+	[184.2] riaggancio a mano: agganciato in dieci secondi
+	[197.1] scansione a caldo da agganciati: 7 reti in 3 s, collegamento intatto
+	[231.5] e un'altra: 8 reti, sempre senza cadere
+
+La scansione a caldo da agganciati — il pezzo che temevo — non si sente
+nemmeno. Il riaggancio invece è fallito per una trama sola persa: una
+management frame è una trasmissione non riscontrata, perderne una è ordinario,
+e noi rinunciavamo dopo la prima.
+
+Poi la coda. `g_bss` veniva scritto al momento della richiesta di
+associazione, non alla creazione del peer; l'aggancio fallito si è fermato
+prima, quindi ha lasciato un peer nel firmware con `g_bss` ancora a zero. Lo
+sgancio seguente ha mandato `PEER_DELETE` per `00:00:00:00:00:00` e il peer
+vero è rimasto; il riaggancio dopo ha creato **lo stesso indirizzo una seconda
+volta**. Da lì la stazione trasmetteva (TCL e tx_comp si muovevano) e non
+riceveva più niente: `reo_dst` fermo, i DISCOVER del DHCP in uscita senza una
+risposta. Associati, con la chiave installata e il peer autorizzato, e sordi.
+
+**1355.** Quattro riparazioni: autenticazione e associazione chieste tre volte
+invece di una, come fa mac80211; `g_bss` scritto alla creazione del peer, così
+lo sgancio cancella sempre quello che ha creato; un aggancio che si ferma a
+metà viene smontato e ritentato una volta; e il timeout non viene più
+convertito in `EAUTH`. Quella conversione serviva quando wifid non ci mandava
+mai la chiave e l'unico modo di fargli chiedere la password era dire che era
+sbagliata; adesso la radio distingue da sé — `EAUTH` se l'access point ha
+cominciato la stretta di mano e si è fermato (chiave sbagliata davvero),
+`ETIMEDOUT` se non ha mai risposto — e «Incorrect password» non compare più
+per una trama persa.

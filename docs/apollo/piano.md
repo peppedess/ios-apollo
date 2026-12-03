@@ -27,19 +27,23 @@ iOS, quando tocchi una rete e scrivi la password. Il percorso c'è: `sta_join` r
 come PMK già derivato, DHCP completo. Il pezzo mancante era `capability` nel risultato di
 scansione: senza il bit Privacy, iOS considerava aperta ogni rete e non chiedeva mai la password.
 
-**2. La scansione a caldo.** `sta_scan` non fa niente e `sta_heard` serve i risultati della
-scansione fatta all'avvio. Serve una scansione vera su richiesta, sul canale di casa, **senza
-perdere il collegamento** (in ath11k: i tempi di riposo minimo/massimo sul canale di casa).
-*Fatto quando*: tiri giù la lista nelle Impostazioni e compaiono reti nuove.
+**2. ~~La scansione a caldo.~~ FATTO (1354, k198).** `sta_scan` non faceva niente e `sta_heard`
+serviva i risultati della scansione fatta all'avvio. — **3 dicembre 2026**: scansione vera su
+richiesta, una ogni venti secondi al massimo; k198 ne ha fatte due da agganciati, 7 e poi 8 reti in
+tre secondi, senza che il collegamento se ne accorgesse. La lista è passata da 3 reti a 8.
 
-**3. Aggancio e sgancio su richiesta.** `sta_leave` risponde `ENOTSUP`; `sta_join` accetta solo la
-rete su cui siamo già. Oggi spegnere e riaccendere il Wi-Fi dalle Impostazioni lascia la rete fuori
-dalla lista finché non riavvii il kernel.
-*Fatto quando*: spegni e riaccendi il Wi-Fi e si riaggancia da solo.
+**3. ~~Aggancio e sgancio su richiesta.~~ FATTO (1354–1355, k198–k199).** `sta_leave` rispondeva
+`ENOTSUP`. — **3 dicembre 2026**: `wifi_leave()` smonta l'associazione (deauth, VDEV_DOWN,
+VDEV_STOP, PEER_DELETE) e il riaggancio rifà tutto da capo. k198 ha sganciato pulito e riagganciato;
+il primo tentativo era fallito per una trama di autenticazione persa a -78 dBm, da cui 1355:
+autenticazione e associazione chieste tre volte, e un aggancio a metà smontato e ritentato.
 
-**4. Riconnessione.** Access point che sparisce, telefono fuori portata, risveglio. Oggi non c'è
-niente: il collegamento cade e non torna.
-*Fatto quando*: spegni il router, lo riaccendi, e dopo un minuto sei di nuovo online.
+**4. Riconnessione (1354, da provare sul campo).** Tre modi di accorgersene: la trama di
+deautenticazione, l'evento 0x6001 (il firmware rinuncia al peer) e il 0xb001 motivo 1 (beacon miss).
+Si smonta l'associazione e si avvisa iOS con `redwood_sta_lost`, che fa richiedere la rete a wifid
+con la chiave del portachiavi — e quella richiesta torna come un aggancio normale.
+*Fatto quando*: spegni il router, lo riaccendi, e dopo un minuto sei di nuovo online. Non ancora
+provato: serve spegnere davvero il router.
 
 ### 1B. Buchi funzionali
 
@@ -70,12 +74,17 @@ kernel si riavvia da solo entro i quattro minuti.
 sempre alla stessa velocità.
 
 **11. La potenza del segnale riportata a iOS.** Le tacche nella barra di stato vengono da RSSI che
-non riempiamo.
+non riempiamo. Da 1354 il valore si aggiorna a ogni scansione invece di restare quello dell'avvio,
+ma resta il valore di una scansione, non la potenza del collegamento momento per momento: quella
+va letta dai descrittori di ricezione o chiesta al firmware.
 
 ### Ordine proposto per il Wi-Fi
 
 1 (passphrase) → 3 (aggancio/sgancio) → 2 (scansione a caldo) → 4 (riconnessione) → 5 (chiave di
 gruppo) → 6 (5 GHz) → il resto.
+
+**Al 3 dicembre 2026 sera**: 1, 2 e 3 sono fatti, il 4 è scritto e aspetta una prova col router
+spento. Il prossimo è il 5, la chiave di gruppo.
 
 Il motivo: con 1 e 3 il Wi-Fi smette di essere una dimostrazione e diventa una funzione del
 telefono, e l'immagine diventa condivisibile. La chiave di gruppo è la cosa più interessante da
