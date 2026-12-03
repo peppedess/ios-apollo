@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 7fbcc9a..6e015ee 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3227,7 +3227,30 @@ wifi_install_gtk(void)
+ 				klen = 32u;
+ 			}
+ 			printf("SWEET WPA: the group key is %u bytes, index %u\n", klen, idx);
+-			wifi_install_key(g_bss, kd + at + 8, klen, idx, 1);
++			/*
++			 * And not installed, for now.
++			 *
++			 * The group key is what kills the firmware. No run before k172 ever saw a SYS_ERR;
++			 * every run from k172 on -- the first that installed one -- crashes between seven
++			 * and fourteen seconds after the handshake, eight times out of ten, and what is
++			 * left afterwards is a transmit ring whose tail never moves again because there is
++			 * nothing on the other end of it. It is not the traffic: k181 crashed at
++			 * sixty-four seconds with en0 not having sent a single frame until a hundred and
++			 * two.
++			 *
++			 * What the key costs us is receiving broadcast and multicast, and the DHCP answer
++			 * this is all for comes back in unicast, under the pairwise key. So it stays out
++			 * until the install is understood -- the replay counter from message three, which
++			 * we pass as zero, and the two group fields at the end of the structure are the
++			 * places to look. sweetgtk=1 puts it back.
++			 */
++			uint32_t gtk = 0;
++			(void)PE_parse_boot_argn("sweetgtk", &gtk, sizeof(gtk));
++			if (gtk) {
++				wifi_install_key(g_bss, kd + at + 8, klen, idx, 1);
++			} else {
++				printf("SWEET WPA: the group key is left out (sweetgtk=1 to install it)\n");
++			}
+ 			return;
+ 		}
+ 		at += 2u + len;
