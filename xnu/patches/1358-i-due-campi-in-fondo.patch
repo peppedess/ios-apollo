@@ -1,0 +1,31 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 9d0b83b..d6676c9 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3821,8 +3821,24 @@ wifi_install_key(const uint8_t *mac, const uint8_t *key, uint32_t klen, uint32_t
+ 	p[20] = klen;                                                   /* key_len */
+ 	p[21] = 0;                                                      /* key_txmic_len */
+ 	p[22] = 0;                                                      /* key_rxmic_len */
+-	p[23] = 0;                                                      /* is_group_key_id_valid */
+-	p[24] = 0;                                                      /* group_key_id */
++	/*
++	 * And the two fields at the end, which have been zero since the command was written.
++	 *
++	 * k201 against k202 says the group key breaks our broadcast transmissions and nothing else:
++	 * with the key in before the DHCP, thirteen requests go out and none is answered; with the key
++	 * in after it, ninety megabytes pass and the multicast of the house arrives. Receiving is fine
++	 * either way, so what the access point cannot read is what we send to the broadcast address --
++	 * and a station must send everything under the pairwise key, whatever the destination.
++	 *
++	 * These two are what tells the firmware which group key is the current one. Left at zero, the
++	 * suspicion is that it takes the one we just installed as the vdev's default and starts using
++	 * it for anything addressed to a group, ours included. ath11k leaves them zero, but ath11k also
++	 * runs a firmware a good deal newer than this one.
++	 */
++	uint32_t gkid = 1;
++	(void)PE_parse_boot_argn("sweetgkid", &gkid, sizeof(gkid));
++	p[23] = (group && gkid) ? 1u : 0u;                              /* is_group_key_id_valid */
++	p[24] = (group && gkid) ? idx : 0u;                             /* group_key_id */
+ 	w[27] = (0x011u << 16) | klen;
+ 	memcpy(&w[28], key, klen);
+ 	printf("SWEET WMI: installing the %s key %u, %u bytes, %02x %02x %02x %02x\n",
