@@ -1,0 +1,731 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index be1c976..ee7ab18 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -824,6 +824,19 @@ static int8_t g_net_rssi[WIFI_MAX_NETS];
+ static uint8_t g_net_rsn[WIFI_MAX_NETS][72];
+ static uint8_t g_net_rsn_len[WIFI_MAX_NETS];
+ static uint32_t g_nnets;
++/*
++ * Which scan each entry was last heard in.
++ *
++ * The list is never emptied: a network we heard once stays, because wifid asks for the whole list
++ * every time somebody opens Settings and a network that blinks out of one scan should not blink out
++ * of the panel. But the signal strength has to be this scan's, not the loudest beacon since boot --
++ * that is what made the bars in the status bar a fossil of the boot scan -- so the first beacon of a
++ * new scan overwrites the entry and the rest of that scan keep the loudest.
++ */
++static uint8_t g_net_gen[WIFI_MAX_NETS];
++static uint8_t g_scan_gen = 1;
++static volatile int g_hs_done;          /* the four-way handshake went through: there is a link */
++static volatile int g_link_lost;        /* ... and the access point has just taken it away */
+ 
+ static uint32_t
+ ring_next(uint32_t off, uint32_t base, uint32_t n)
+@@ -1840,6 +1853,35 @@ htc_rx(uint32_t pipe, const uint8_t *p, uint32_t n)
+ 				g_htc.scan_done = 1;
+ 			}
+ 		}
++		/*
++		 * And the two ways the firmware tells us the link is gone without the access point saying so.
++		 *
++		 * The event ids follow the same scheme as the commands, which this firmware has already
++		 * confirmed twice: the scan event arrived as 0x3001 and the commands run 0x3001 scan,
++		 * 0x4003 pdev, 0x5005 vdev, 0x6001 peer, 0x7008 management, exactly the group numbering
++		 * ath11k's enum uses. So 0x6001 going the other way is WMI_PEER_STA_KICKOUT -- the firmware
++		 * has stopped getting acknowledgements and has given the peer up -- and 0xb001 is
++		 * WMI_ROAM_EVENTID, whose reason 1 is a beacon miss: the access point has gone quiet.
++		 *
++		 * Those two are the router being switched off, and the phone being carried out of range.
++		 * Nothing else notices either: a deauthentication frame is sent by an access point that is
++		 * still there, and an access point that is not there sends nothing at all.
++		 */
++		if (m0 == 0x6001u) {                                    /* WMI_PEER_STA_KICKOUT_EVENTID */
++			printf("SWEET WMI: the firmware has given the peer up\n");
++			if (g_hs_done) {
++				g_link_lost = 1;
++			}
++		}
++		if (m0 == 0xb001u && n >= 16 + 12) {                    /* WMI_ROAM_EVENTID */
++			uint32_t f[3] = { 0 };
++			memcpy(f, p + 16, sizeof(f));
++			printf("SWEET WMI: roam event, vdev %u reason %u rssi %u%s\n", f[0], f[1], f[2],
++			    f[1] == 1u ? " (beacon miss)" : "");
++			if (f[1] == 1u && g_hs_done) {
++				g_link_lost = 1;
++			}
++		}
+ 		/*
+ 		 * 0x1d011 arrives in 1.5 KiB lumps tagged 0x11, ARRAY_BYTE: it is the firmware talking. We spent
+ 		 * a run opening DIAG channels to get this and it was coming over WMI all along.
+@@ -1959,6 +2001,14 @@ htc_rx(uint32_t pipe, const uint8_t *p, uint32_t n)
+ 					g_htc.assoc_resp = 1;
+ 				} else if (sub == 12u || sub == 10u) {
+ 					printf("SWEET WIFI: the access point sent us away, reason %u\n", a);
++					/*
++					 * And that is the link gone. Not from here, though: this is the receive
++					 * thread, and the firmware belongs to the Wi-Fi thread alone. Leave the
++					 * word and let it do the tearing down and the telling of iOS.
++					 */
++					if (g_hs_done) {
++						g_link_lost = 1;
++					}
+ 				}
+ 				return;
+ 			}
+@@ -1971,15 +2021,22 @@ htc_rx(uint32_t pipe, const uint8_t *p, uint32_t n)
+ 				}
+ 			}
+ 			if (known < WIFI_MAX_NETS) {
+-				/* already named: keep the best signal we have heard from it and say nothing */
+-				if ((int8_t)rssi > g_net_rssi[known]) {
++				/* already named: this scan's signal, the loudest within the scan, and say nothing */
++				if (g_net_gen[known] != g_scan_gen || (int8_t)rssi > g_net_rssi[known]) {
+ 					g_net_rssi[known] = (int8_t)rssi;
++					g_net_gen[known] = g_scan_gen;
++					g_net_chan[known] = (uint8_t)chan;
++					if (rsn && rsnlen && rsnlen <= sizeof(g_net_rsn[0])) {
++						memcpy(g_net_rsn[known], rsn, rsnlen);
++						g_net_rsn_len[known] = (uint8_t)rsnlen;
++					}
+ 				}
+ 			} else if (g_nnets < WIFI_MAX_NETS) {
+ 				memcpy(g_nets[g_nnets], bss, 6);
+ 				strlcpy(g_net_ssid[g_nnets], ssid, sizeof(g_net_ssid[0]));
+ 				g_net_chan[g_nnets] = (uint8_t)chan;
+ 				g_net_rssi[g_nnets] = (int8_t)rssi;
++				g_net_gen[g_nnets] = g_scan_gen;
+ 				if (rsn && rsnlen <= sizeof(g_net_rsn[0])) {
+ 					memcpy(g_net_rsn[g_nnets], rsn, rsnlen);
+ 					g_net_rsn_len[g_nnets] = (uint8_t)rsnlen;
+@@ -2058,6 +2115,8 @@ ce_poll(void)
+  */
+ static int wifi_wait(volatile int *flag, int timeout_ms, const char *what);
+ static void wifi_join(const char *want, const uint8_t *pmk);
++static void wifi_leave(void);
++static void wifi_rescan(void);
+ static void wifi_hand_to_en0(void);
+ static void wifi_vdev_param(uint32_t id, uint32_t value);
+ struct vdev_start_variant {
+@@ -2078,10 +2137,18 @@ static void wifi_vdev_start(uint32_t freq, const struct vdev_start_variant *v);
+  * -- and what was missing was somewhere to put it and somebody to act on it.
+  *
+  * The station layer writes the request here and waits; the driver's own thread, which is the only one
+- * allowed to drive the firmware, picks it up and answers. g_join_want is the handshake between the
+- * two: 1 means there is something to do, 0 means it is done and g_join_result says how it went.
++ * allowed to drive the firmware, picks it up and answers. g_req_want is the handshake between the
++ * two: it names what to do -- join, leave, scan -- and goes back to zero when it is done, with
++ * g_req_done set and g_join_result saying how it went.
+  */
+-static volatile int g_join_want, g_join_done;
++#define WIFI_REQ_JOIN   1
++#define WIFI_REQ_LEAVE  2
++#define WIFI_REQ_SCAN   3
++static volatile int g_req_want, g_req_done;
++static int g_service_running;           /* the Wi-Fi thread is in the loop and serving requests */
++static uint32_t g_ticks = 1;            /* one per turn of that loop, about five a second */
++static uint32_t g_scan_at;              /* the turn the last scan finished on */
++static int g_up;                        /* there is a peer and a started vdev to take down */
+ static int g_rx_thread_running;
+ static int g_join_result;
+ static char g_join_ssid[WIFI_SSID_MAX + 1];
+@@ -2204,7 +2271,6 @@ static uint8_t g_snonce[32];            /* ours, made up on the spot */
+ static uint8_t g_ptk[48];               /* signing key, encryption key, traffic key */
+ static uint8_t g_replay[8];
+ static int g_ptk_ready;
+-static volatile int g_hs_done;
+ 
+ /*
+  * And what bsd/dev/apollo_sta.c hangs on, to put en0 on top of this. It takes and gives Ethernet
+@@ -2212,6 +2278,7 @@ static volatile int g_hs_done;
+  */
+ void (*apollo_wifi_rx_hook)(const uint8_t *frame, size_t length);
+ void (*apollo_wifi_ready_hook)(void);
++void (*apollo_wifi_lost_hook)(void);
+ static uint32_t g_hs_try;
+ 
+ static void
+@@ -2237,6 +2304,7 @@ static void wifi_install_key(const uint8_t *mac, const uint8_t *key, uint32_t kl
+ static uint32_t g_rx_shown;            /* how many received frames have been printed */
+ static void wifi_htt_rings(void);
+ static void wifi_scan(void);
++static void wifi_scan_send(void);
+ 
+ /*
+  * Wi-Fi phase 4c: a station vdev and a scan, as ath11k does (wmi.c ath11k_wmi_vdev_create and
+@@ -2565,6 +2633,105 @@ wifi_scan(void)
+ 	wifi_vdev_create();
+ 	volatile int settle = 0;
+ 	(void)wifi_wait(&settle, 300, "after vdev create");
++	wifi_scan_send();
++	/*
++	 * 1: join by ourselves, with the name and passphrase compiled in, as every run up to k192 did.
++	 * 2: do not join. Hand en0 to iOS straight after the scan and wait for wifid to ask for a
++	 *    network by name, with the key the user typed. That is the only way the phone can join
++	 *    anything but one hard-coded network, and the only way an image of this kernel can be given
++	 *    to anybody, since the passphrase is in the source and therefore in the binary.
++	 * 0: neither.
++	 */
++	uint32_t join = 2;
++	(void)PE_parse_boot_argn("sweetjoin", &join, sizeof(join));
++	if (join == 1u && g_nnets) {
++		wifi_join(WIFI_TARGET_SSID, NULL);
++	} else if (join >= 2u) {
++		printf("SWEET WIFI: waiting for wifid to ask for a network\n");
++		wifi_hand_to_en0();
++	}
++	/*
++	 * Twenty seconds at the end, but only when we are reading the firmware's own log: it ships that
++	 * only once its ring fills, so the wait exists to give it time to overflow. When we are not
++	 * reading it there is nothing left to wait for, and twenty seconds a cycle at ten cycles a night
++	 * is three minutes of watching the phone do nothing. sweettail overrides it either way.
++	 */
++	uint32_t fwlog = 0, tail = 0;
++	(void)PE_parse_boot_argn("sweetfwlog", &fwlog, sizeof(fwlog));
++	if (!PE_parse_boot_argn("sweettail", &tail, sizeof(tail))) {
++		tail = fwlog ? 20000u : 2000u;
++	}
++	volatile int never = 0;
++	if (join >= 2u) {
++		/*
++		 * And then this thread stays, because it is the only one that may talk to the firmware.
++		 * It drains the event rings and serves whatever wifid asks for, one request at a time.
++		 */
++		g_service_running = 1;
++		for (;;) {
++			int what = g_req_want;
++
++			if (what == WIFI_REQ_JOIN) {
++				printf("SWEET WIFI: wifid asks for \"%s\"\n", g_join_ssid);
++				/*
++				 * And whatever we are on comes down first. A second vdev start on a
++				 * started vdev is refused, the peer already exists, and the handshake
++				 * state belongs to the old network: joining a different one means
++				 * leaving this one properly, which is the whole of request 2.
++				 */
++				if (g_up) {
++					wifi_leave();
++				}
++				g_hs_done = 0;
++				g_join_result = 0;
++				wifi_join(g_join_ssid, g_join_pmk);
++				if (g_join_result == 0 && !g_hs_done) {
++					g_join_result = ETIMEDOUT;
++				}
++				printf("SWEET WIFI: \"%s\": %s\n", g_join_ssid,
++				    g_join_result == 0 ? "joined" : "no");
++			} else if (what == WIFI_REQ_LEAVE) {
++				printf("SWEET WIFI: wifid asks to leave\n");
++				wifi_leave();
++				g_join_result = 0;
++			} else if (what == WIFI_REQ_SCAN) {
++				wifi_rescan();
++				g_join_result = 0;
++			}
++			if (what != 0) {
++				g_req_want = 0;
++				g_req_done = 1;
++			} else if (g_link_lost) {
++				/*
++				 * Nobody asked: the access point sent a deauthentication or a
++				 * disassociation and the link is gone. Take it down on this side too --
++				 * the peer and the vdev are still there as far as the firmware knows --
++				 * and tell iOS, which answers by asking for the network again with the
++				 * key it has in the keychain. That request comes back here as a join.
++				 */
++				g_link_lost = 0;
++				printf("SWEET WIFI: the link is gone; taking it down and telling iOS\n");
++				wifi_leave();
++				if (apollo_wifi_lost_hook) {
++					apollo_wifi_lost_hook();
++				}
++			}
++			(void)wifi_wait(&never, 200, NULL);
++			g_ticks++;
++		}
++	}
++	(void)wifi_wait(&never, (int)tail, "at the end of the Wi-Fi work");
++}
++
++/*
++ * The scan command on its own, so that a second scan costs only the command.
++ *
++ * The first one has to set the pdev up, hand over the channel list and create the vdev; none of that
++ * wants doing twice, and wifid asks for a scan every time somebody opens Settings -> Wi-Fi.
++ */
++static void
++wifi_scan_send(void)
++{
+ 	static uint32_t m[1 + 40 + 24];
+ 	uint32_t *w = m;
+ 	memset(m, 0, sizeof(m));
+@@ -2645,6 +2812,7 @@ wifi_scan(void)
+ 		 * still reaches the head and the scan still hears nothing, it is not starvation.
+ 		 */
+ 		dp_census("post-scan");
++		g_scan_at = g_ticks;
+ 		for (uint32_t i = 0; i < g_nnets; i++) {
+ 			printf("SWEET WIFI:   %02x:%02x:%02x:%02x:%02x:%02x  ch %-3u  %4d dBm  \"%s\"\n", g_nets[i][0],
+ 			    g_nets[i][1], g_nets[i][2], g_nets[i][3], g_nets[i][4], g_nets[i][5], g_net_chan[i],
+@@ -2658,57 +2826,48 @@ wifi_scan(void)
+ 			}
+ 		}
+ 	}
+-	/*
+-	 * 1: join by ourselves, with the name and passphrase compiled in, as every run up to k192 did.
+-	 * 2: do not join. Hand en0 to iOS straight after the scan and wait for wifid to ask for a
+-	 *    network by name, with the key the user typed. That is the only way the phone can join
+-	 *    anything but one hard-coded network, and the only way an image of this kernel can be given
+-	 *    to anybody, since the passphrase is in the source and therefore in the binary.
+-	 * 0: neither.
+-	 */
+-	uint32_t join = 2;
+-	(void)PE_parse_boot_argn("sweetjoin", &join, sizeof(join));
+-	if (join == 1u && g_nnets) {
+-		wifi_join(WIFI_TARGET_SSID, NULL);
+-	} else if (join >= 2u) {
+-		printf("SWEET WIFI: waiting for wifid to ask for a network\n");
+-		wifi_hand_to_en0();
++}
++
++/*
++ * A scan on demand, which is what wifid asks for every time the Wi-Fi panel is opened.
++ *
++ * Only the command: the pdev, the channel list and the vdev are set up once and setting them up
++ * again would be a second vdev create on a vdev that is associated. The scan itself runs on the vdev
++ * we are joined to, which is what ath11k does as well -- the firmware leaves the home channel for
++ * the dwell time, comes back for min_rest_time, and the access point sees a station that went quiet
++ * for a moment. Thirteen channels at a hundred and fifty milliseconds is a few seconds of that.
++ *
++ * Hence the rate limit. wifid asks again every couple of seconds while the panel is open, and
++ * scanning every couple of seconds while associated is how a connection is lost for no reason; one
++ * scan per twenty seconds is enough to see a network appear and little enough not to be felt. The
++ * answer in between is the list we already have, which is what sta_heard serves anyway.
++ */
++static void
++wifi_rescan(void)
++{
++	uint32_t every = 100;                                           /* in turns of the loop: ~20 s */
++
++	(void)PE_parse_boot_argn("sweetscangap", &every, sizeof(every));
++	if (g_scan_at != 0u && g_ticks - g_scan_at < every) {
++		printf("SWEET WIFI: scan asked for again after %u turns: the list stands (%u networks)\n",
++		    g_ticks - g_scan_at, g_nnets);
++		return;
+ 	}
+-	/*
+-	 * Twenty seconds at the end, but only when we are reading the firmware's own log: it ships that
+-	 * only once its ring fills, so the wait exists to give it time to overflow. When we are not
+-	 * reading it there is nothing left to wait for, and twenty seconds a cycle at ten cycles a night
+-	 * is three minutes of watching the phone do nothing. sweettail overrides it either way.
+-	 */
+-	uint32_t fwlog = 0, tail = 0;
+-	(void)PE_parse_boot_argn("sweetfwlog", &fwlog, sizeof(fwlog));
+-	if (!PE_parse_boot_argn("sweettail", &tail, sizeof(tail))) {
+-		tail = fwlog ? 20000u : 2000u;
++	uint32_t hot = 1;
++	(void)PE_parse_boot_argn("sweethotscan", &hot, sizeof(hot));
++	if (!hot && g_hs_done) {
++		printf("SWEET WIFI: no scanning while joined (sweethotscan=0)\n");
++		return;
+ 	}
+-	volatile int never = 0;
+-	if (join >= 2u) {
+-		/*
+-		 * And then this thread stays, because it is the only one that may talk to the firmware.
+-		 * It drains the event rings and serves whatever wifid asks for, one request at a time.
+-		 */
+-		for (;;) {
+-			if (g_join_want) {
+-				printf("SWEET WIFI: wifid asks for \"%s\"\n", g_join_ssid);
+-				g_hs_done = 0;
+-				g_join_result = 0;
+-				wifi_join(g_join_ssid, g_join_pmk);
+-				if (g_join_result == 0 && !g_hs_done) {
+-					g_join_result = ETIMEDOUT;
+-				}
+-				printf("SWEET WIFI: \"%s\": %s\n", g_join_ssid,
+-				    g_join_result == 0 ? "joined" : "no");
+-				g_join_want = 0;
+-				g_join_done = 1;
+-			}
+-			(void)wifi_wait(&never, 200, NULL);
+-		}
++	printf("SWEET WIFI: wifid asks for a scan; %u networks so far%s\n", g_nnets,
++	    g_hs_done ? ", and we are joined" : "");
++	g_scan_gen++;
++	if (g_scan_gen == 0u) {
++		g_scan_gen = 1;
+ 	}
+-	(void)wifi_wait(&never, (int)tail, "at the end of the Wi-Fi work");
++	g_htc.scan_done = 0;
++	g_htc.aps = 0;
++	wifi_scan_send();
+ }
+ 
+ /*
+@@ -3022,6 +3181,65 @@ wifi_vdev_up(const uint8_t *bssid, uint32_t aid)
+ 	(void)wifi_wait(&settled, 300, "after the vdev up");
+ }
+ 
++/*
++ * And the other way round: down, stop, delete.
++ *
++ * Three commands out of the firmware's own table, the same shape as the three above them.
++ * 0x5006 WMI_VDEV_DOWN is tag 0x05d and eight bytes with the header, so one word of payload, the
++ * vdev; 0x5007 WMI_VDEV_STOP is tag 0x05e and the same; 0x6002 WMI_PEER_DELETE is tag 0x062 and
++ * sixteen, which is the vdev and the address in two words, exactly as the create wants them.
++ *
++ * The order is ath11k's. A station that disassociates brings the vdev down
++ * (ath11k_bss_disassoc -> ath11k_wmi_vdev_down); then, on this chip and only on this chip, because
++ * the hardware table sets vdev_start_delay for the QCA6390, ath11k_mac_station_remove stops the
++ * vdev before deleting the peer. We had the start in that order too, for the same reason.
++ */
++static void
++wifi_vdev_down(void)
++{
++	static uint32_t m[3];
++	memset(m, 0, sizeof(m));
++	m[0] = 0x5006;                                                  /* WMI_VDEV_DOWN_CMDID */
++	m[1] = (0x05du << 16) | 4u;                                     /* 8 bytes with the header */
++	m[2] = 0;                                                       /* vdev_id */
++	printf("SWEET WMI: vdev 0 down\n");
++	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, sizeof(m));
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 200, "after the vdev down");
++}
++
++static void
++wifi_vdev_stop(void)
++{
++	static uint32_t m[3];
++	memset(m, 0, sizeof(m));
++	m[0] = 0x5007;                                                  /* WMI_VDEV_STOP_CMDID */
++	m[1] = (0x05eu << 16) | 4u;                                     /* 8 bytes with the header */
++	m[2] = 0;                                                       /* vdev_id */
++	printf("SWEET WMI: vdev 0 stop\n");
++	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, sizeof(m));
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 300, "after the vdev stop");
++}
++
++static void
++wifi_peer_delete(const uint8_t *bssid)
++{
++	static uint32_t m[5];
++	memset(m, 0, sizeof(m));
++	m[0] = 0x6002;                                                  /* WMI_PEER_DELETE_CMDID */
++	m[1] = (0x062u << 16) | 12u;                                    /* 16 bytes with the header */
++	m[2] = 0;                                                       /* vdev_id */
++	memcpy(&m[3], bssid, 4);
++	memcpy(&m[4], bssid + 4, 2);
++	m[4] &= 0xffffu;
++	printf("SWEET WMI: peer %02x:%02x:%02x:%02x:%02x:%02x delete\n", bssid[0], bssid[1], bssid[2],
++	    bssid[3], bssid[4], bssid[5]);
++	htc_send(&g_ce3, g_htc.wmi_eid, (const uint8_t *)m, sizeof(m));
++	volatile int settled = 0;
++	(void)wifi_wait(&settled, 200, "after the peer delete");
++}
++
+ static void
+ wifi_peer_create(const uint8_t *bssid)
+ {
+@@ -3614,6 +3832,67 @@ wifi_peer_authorize(const uint8_t *mac)
+ 	(void)wifi_wait(&settled, 300, "after authorising the peer");
+ }
+ 
++/*
++ * Off the air, which until now was the one thing this driver could not do.
++ *
++ * Everything the join built, taken down in the reverse order, plus a deauthentication frame first so
++ * that the access point forgets us rather than keeping a station that has stopped answering: a
++ * rejoin against an access point that still holds the old association is the kind of thing that
++ * works four times out of five.
++ *
++ * It is called from three places and all three are the Wi-Fi thread: wifid asking to leave (the
++ * Wi-Fi switch, or forgetting the network), wifid asking for a different network, and the link
++ * falling over by itself. Nothing else may call it, because nothing else may talk to the firmware.
++ */
++static void
++wifi_leave(void)
++{
++	uint8_t bss[6];
++
++	if (!g_up) {
++		printf("SWEET WIFI: nothing to leave\n");
++		return;
++	}
++	memcpy(bss, g_bss, 6);
++	/*
++	 * This first and before anything is sent: it is what stops en0 handing us frames for a link
++	 * that is being dismantled, and what makes apollo_wifi_joined() tell iOS the truth.
++	 */
++	g_hs_done = 0;
++	g_up = 0;
++	printf("SWEET WIFI: leaving %02x:%02x:%02x:%02x:%02x:%02x\n", bss[0], bss[1], bss[2], bss[3],
++	    bss[4], bss[5]);
++	uint8_t frame[32];
++	memset(frame, 0, sizeof(frame));
++	uint32_t o = wifi_mgmt_hdr(frame, 12, bss);                     /* deauthentication */
++	frame[o + 0] = 3;                                               /* reason 3: leaving */
++	frame[o + 1] = 0;
++	wifi_mgmt_tx(frame, o + 2, 0);
++	volatile int sent = 0;
++	(void)wifi_wait(&sent, 100, NULL);
++	wifi_vdev_down();
++	wifi_vdev_stop();
++	wifi_peer_delete(bss);
++	/*
++	 * And the handshake's memory with it. The next join derives its own keys from its own nonces,
++	 * and a stale anonce or replay counter left lying about is a message two the access point will
++	 * not accept.
++	 */
++	memset(g_bss, 0, sizeof(g_bss));
++	memset(g_anonce, 0, sizeof(g_anonce));
++	memset(g_snonce, 0, sizeof(g_snonce));
++	memset(g_ptk, 0, sizeof(g_ptk));
++	memset(g_replay, 0, sizeof(g_replay));
++	g_ptk_ready = 0;
++	g_pmk_ready = 0;
++	g_htc.auth_resp = 0;
++	g_htc.assoc_resp = 0;
++	g_htc.auth_status = 0;
++	g_htc.assoc_status = 0;
++	g_htc.assoc_aid = 0;
++	printf("SWEET WIFI: off the air\n");
++}
++
+ /*
+  * The radio handed to iOS: the thread that keeps reading the rings, and en0 attached on top of it.
+  *
+@@ -3641,6 +3920,35 @@ wifi_hand_to_en0(void)
+ 	}
+ }
+ 
++/*
++ * One request to the Wi-Fi thread, and the wait for its answer.
++ *
++ * Whoever calls this is on wifid's own ioctl thread and may not touch the firmware: the Wi-Fi thread
++ * is the only one that may, and it is sitting in its loop two hundred milliseconds at a time looking
++ * for exactly this. So leave the word and sleep. One request at a time, which is all wifid ever has
++ * outstanding, and a timeout so that a firmware that has died does not take the ioctl with it.
++ */
++static int
++wifi_request(unsigned what, int timeout_ms)
++{
++	if (!g_service_running) {
++		return ENXIO;                                           /* nobody is serving: sweetjoin=1 */
++	}
++	if (g_req_want) {
++		return EBUSY;
++	}
++	g_req_done = 0;
++	g_join_result = 0;
++	g_req_want = (int)what;
++	for (int ms = 0; ms < timeout_ms && !g_req_done; ms += 50) {
++		pc_msleep(50);
++	}
++	if (!g_req_done) {
++		return ETIMEDOUT;
++	}
++	return g_join_result;
++}
++
+ /*
+  * A network asked for by name, from the station layer, with the key wifid got from the user.
+  *
+@@ -3656,7 +3964,7 @@ apollo_wifi_join_request(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *p
+ 	if (ssid_len == 0u || ssid_len > WIFI_SSID_MAX) {
+ 		return EINVAL;
+ 	}
+-	if (g_join_want) {
++	if (g_req_want) {
+ 		return EBUSY;
+ 	}
+ 	memset(g_join_ssid, 0, sizeof(g_join_ssid));
+@@ -3678,16 +3986,30 @@ apollo_wifi_join_request(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *p
+ 	} else {
+ 		return EINVAL;
+ 	}
+-	g_join_done = 0;
+-	g_join_result = 0;
+-	g_join_want = 1;
+-	for (int ms = 0; ms < 30000 && !g_join_done; ms += 50) {
+-		pc_msleep(50);
+-	}
+-	if (!g_join_done) {
+-		return ETIMEDOUT;
+-	}
+-	return g_join_result;
++	return wifi_request(WIFI_REQ_JOIN, 30000);
++}
++
++/*
++ * The other two things wifid asks for, by the same road.
++ *
++ * Leaving is the Wi-Fi switch, and forgetting a network, and the first half of changing network.
++ * Scanning is the Wi-Fi panel being opened. Both of them used to be answered with a lie -- a scan
++ * that returned the boot scan's list and a leave that said it could not be done -- and the second
++ * lie is what made toggling the Wi-Fi switch leave the network out of the list until the kernel was
++ * restarted: iOS had been told the radio could not let go, so it never asked again properly.
++ */
++int apollo_wifi_leave_request(void);
++int
++apollo_wifi_leave_request(void)
++{
++	return wifi_request(WIFI_REQ_LEAVE, 8000);
++}
++
++int apollo_wifi_scan_request(void);
++int
++apollo_wifi_scan_request(void)
++{
++	return wifi_request(WIFI_REQ_SCAN, 30000);
+ }
+ 
+ static void
+@@ -3776,6 +4098,11 @@ wifi_join(const char *want, const uint8_t *pmk)
+ 	 * when the channel is assigned and only issued later, from ath11k_mac_station_add, after the access
+ 	 * point's peer exists. We had the two in the other order.
+ 	 */
++	/*
++	 * From here on there is something to take down, whether the rest of this join works or not:
++	 * the peer exists, and in a moment the vdev will have been started.
++	 */
++	g_up = 1;
+ 	wifi_peer_create(g_nets[best]);
+ 	wifi_peer_setup(g_nets[best]);
+ 	/*
+diff --git a/bsd/dev/apollo_sta.c b/bsd/dev/apollo_sta.c
+index c8b042b..642d1e7 100644
+--- a/bsd/dev/apollo_sta.c
++++ b/bsd/dev/apollo_sta.c
+@@ -40,8 +40,12 @@ extern bool apollo_wifi_heard(unsigned index, struct redwood_sta_bss *bss);
+ extern bool apollo_wifi_link_bss(struct redwood_sta_bss *bss);
+ extern int apollo_wifi_join_request(const uint8_t *ssid, uint8_t ssid_len, const uint8_t *pmk,
+     const uint8_t *pass, uint8_t pass_len);
++extern int apollo_wifi_leave_request(void);
++extern int apollo_wifi_scan_request(void);
++extern void (*apollo_wifi_lost_hook)(void);
+ 
+ static struct redwood_sta_bss sta_joined_bss;
++static bool sta_joined_for_wifid;         /* the association is wifid's own, not the boot path's */
+ static bool sta_wait_for_wifid = true;    /* report an idle radio until wifid asks to join */
+ static uint32_t sta_wait_for_wifid_arg = 1;
+ 
+@@ -50,23 +54,45 @@ static const uint16_t sta_freqs[] = {
+ 	2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472
+ };
+ 
++/*
++ * The Wi-Fi switch. The radio itself is up from boot and stays up -- there is no command here that
++ * puts a QCA6390 to sleep and brings it back, and finding one is item 10 of the plan -- but being
++ * turned off has to mean leaving the network, or the station stays associated to an access point
++ * that iOS believes it has disconnected from. That is what made the switch a one-way trip.
++ */
+ static int
+-sta_power(__unused bool on)
++sta_power(bool on)
+ {
+-	return 0;                               /* the radio is up from boot and stays up */
++	if (!on && apollo_wifi_joined()) {
++		printf("apollo wifi: Wi-Fi turned off: leaving the network\n");
++		sta_joined_for_wifid = false;
++		redwood_net_link_state(false);
++		(void)apollo_wifi_leave_request();
++	}
++	return 0;
+ }
+ 
+ /*
+- * wifid's order of business is power, then scan, then look at what was heard, then join. None of it
+- * can be refused without wifid giving up on the interface, and none of it needs to reach the radio:
+- * the scan already happened at boot and its results are what sta_heard serves. So these say yes and
+- * report what the radio did, rather than driving it. Running a scan on demand — which means a second
+- * one while joined, on the home channel, without losing the link — is the next piece of real work.
++ * wifid's order of business is power, then scan, then look at what was heard, then join.
++ *
++ * The scan is a real one now: the radio parks on each of the thirteen channels in turn and comes
++ * back, whether or not it is joined to something, and the list sta_heard serves afterwards is what
++ * is on the air rather than what was on the air at boot. The radio rate-limits it to one scan every
++ * twenty seconds, because wifid asks again every couple of seconds while the panel is open and a
++ * station that keeps leaving the channel loses its link; in between, the answer is the list we have.
++ *
++ * An error is not passed on. Whatever happened, sta_heard still has networks to offer, and a scan
++ * reported as failed is a Wi-Fi panel that shows nothing at all.
+  */
+ static int
+ sta_scan(__unused const struct redwood_sta_scan *what)
+ {
+-	return 0;                               /* already done; sta_heard has the results */
++	int rc = apollo_wifi_scan_request();
++
++	if (rc != 0) {
++		printf("apollo wifi: the scan wifid asked for did not run: error %d\n", rc);
++	}
++	return 0;
+ }
+ 
+ static void
+@@ -90,8 +116,6 @@ sta_heard(void (*each)(const struct redwood_sta_bss *bss, void *context), void *
+  * whole time — the ask costs nothing, the handshake already happened — but now the association is
+  * wifid's, and with it the link goes up and configd has something of its own to configure.
+  */
+-static bool sta_joined_for_wifid;
+-
+ static int
+ sta_join(const struct redwood_sta_join *what)
+ {
+@@ -158,10 +182,43 @@ sta_join(const struct redwood_sta_join *what)
+ 	return 0;
+ }
+ 
++/*
++ * Leaving, asked for: the Wi-Fi switch, forgetting the network, or choosing another one.
++ *
++ * The station layer posts REDWOOD_STA_LINK 0 for us the moment this returns, so all that is left to
++ * do here is take en0 down and have the radio dismantle the association.
++ */
+ static int
+ sta_leave(void)
+ {
+-	return ENOTSUP;
++	int rc;
++
++	printf("apollo wifi: wifid asks to leave the network\n");
++	sta_joined_for_wifid = false;
++	redwood_net_link_state(false);
++	rc = apollo_wifi_leave_request();
++	if (rc != 0) {
++		printf("apollo wifi: the radio would not let go: error %d\n", rc);
++	}
++	return 0;
++}
++
++/*
++ * And leaving, not asked for: the access point sent a deauthentication or a disassociation, or
++ * stopped answering. Called from the Wi-Fi thread once it has taken the association down.
++ *
++ * redwood_sta_lost posts the link event with an errno rather than a zero, which is how the Apple80211
++ * side tells iOS the difference between a network it let go of and one that went away. wifid answers
++ * that by asking for the network again, with the key it has in the keychain -- and that request
++ * arrives as an ordinary join, which is the whole of the reconnection.
++ */
++static void
++sta_lost(void)
++{
++	printf("apollo wifi: the link is gone; telling iOS so that it asks again\n");
++	sta_joined_for_wifid = false;
++	redwood_net_link_state(false);
++	redwood_sta_lost(ECONNRESET);
+ }
+ 
+ static void
+@@ -264,6 +321,7 @@ sta_bring_up(__unused void *arg, __unused wait_result_t wr)
+ 	apollo_wifi_address(sta_link.address);
+ 	memcpy(sta_ops.address, sta_link.address, 6);
+ 	apollo_wifi_rx_hook = sta_rx;
++	apollo_wifi_lost_hook = sta_lost;
+ 	if (redwood_net_attach(&sta_link)) {
+ 		/*
+ 		 * And only now the stand-in that configd's interface namer waits for.
