@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 25f1636..9dee9da 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3964,6 +3964,23 @@ dp_ring_init(struct dp_ring *r)
+ static struct dp_ring g_reo_dst[4];
+ static uint32_t g_reo_dst_n, g_reo_tp[4], g_rx_next, g_rx_posted;
+ static uint32_t g_rx_free[LMAC_RX_FREE], g_rx_free_n, g_rx_reused;
++/*
++ * Who holds each buffer: 1 while it is posted and the hardware may write into it, 0 while it is ours.
++ *
++ * Without this a buffer can go onto the free list twice, and twice on the list means twice posted,
++ * which means the hardware hands it back twice, which means four times on the list. k191 multiplied
++ * itself into two hundred and eighty-three thousand "received" frames and three hundred and
++ * sixty-three megabytes in a hundred and forty-seven seconds, all of it the same few buffers over and
++ * over -- buffer 1057 read four hundred and eighty-eight times -- and iOS, handed every frame as many
++ * times as the loop had doubled it, could not use the network at all.
++ *
++ * The old free list was 256 long against a pool of 2048, and that cap was quietly throwing the
++ * duplicates away: not a fix, but a damper, and 1346 removed it without knowing it was there. The cap
++ * was worth removing -- it lost real buffers under load, which is what made the radio go deaf in k188
++ * -- so the damper is replaced by the thing it was standing in for.
++ */
++static uint8_t g_rx_owned[LMAC_RX_POOL];
++static uint32_t g_rx_twice;
+ static struct dp_ring g_allrings[16];
+ static uint32_t g_allrings_n;
+ static vm_offset_t g_rxbuf_va;
+@@ -4088,6 +4105,7 @@ dp_refill(void)
+ 		}
+ 		uint64_t b = g_rxbuf_pa + (uint64_t)idx * LMAC_RX_BUFSZ;
+ 		volatile uint32_t *e = (volatile uint32_t *)(rf->va + hp * 4u);
++		g_rx_owned[idx] = 1;
+ 		e[0] = (uint32_t)b;
+ 		e[1] = (uint32_t)((b >> 32) & 0xffu) | (3u << 8) | (idx << 11);
+ 		hp += rf->esz;
+@@ -4816,8 +4834,14 @@ dp_rx_poll(void)
+ 						c = next;
+ 					}
+ 				}
+-				/* and the buffer goes back to be posted again */
+-				if (cookie < LMAC_RX_POOL && g_rx_free_n < LMAC_RX_FREE) {
++				/* and the buffer goes back to be posted again, once and not twice */
++				if (cookie < LMAC_RX_POOL && !g_rx_owned[cookie]) {
++					if (g_rx_twice++ < 8u) {
++						printf("SWEET DP: buffer %u came back and was already ours: "
++						    "not putting it on the list again\n", cookie);
++					}
++				} else if (cookie < LMAC_RX_POOL && g_rx_free_n < LMAC_RX_FREE) {
++					g_rx_owned[cookie] = 0;
+ 					g_rx_free[g_rx_free_n++] = cookie;
+ 				} else if (cookie < LMAC_RX_POOL) {
+ 					static uint32_t lost;
