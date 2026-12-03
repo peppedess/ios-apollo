@@ -38,12 +38,16 @@ VDEV_STOP, PEER_DELETE) e il riaggancio rifà tutto da capo. k198 ha sganciato p
 il primo tentativo era fallito per una trama di autenticazione persa a -78 dBm, da cui 1355:
 autenticazione e associazione chieste tre volte, e un aggancio a metà smontato e ritentato.
 
-**4. Riconnessione (1354, da provare sul campo).** Tre modi di accorgersene: la trama di
+**4. Riconnessione (1354–1356, metà provata).** Tre modi di accorgersene: la trama di
 deautenticazione, l'evento 0x6001 (il firmware rinuncia al peer) e il 0xb001 motivo 1 (beacon miss).
 Si smonta l'associazione e si avvisa iOS con `redwood_sta_lost`, che fa richiedere la rete a wifid
 con la chiave del portachiavi — e quella richiesta torna come un aggancio normale.
-*Fatto quando*: spegni il router, lo riaccendi, e dopo un minuto sei di nuovo online. Non ancora
-provato: serve spegnere davvero il router.
+iOS però non riaggancia da solo: k199 lo mostra fare trentuno scansioni di fila senza mai chiedere
+un aggancio. Da 1356 la rete se la tiene il kernel — un filo di servizio la rimette a posto dopo lo
+spegnimento dell'interruttore (sei tentativi) e dopo una caduta (dodici, cioè due minuti), mai dopo
+che l'utente ha chiesto di andarsene.
+*Fatto quando*: spegni il router, lo riaccendi, e dopo un minuto sei di nuovo online. **k200**: il
+riaggancio dopo l'interruttore del Wi-Fi funziona. Resta da provare col router spento davvero.
 
 ### 1B. Buchi funzionali
 
@@ -83,8 +87,9 @@ va letta dai descrittori di ricezione o chiesta al firmware.
 1 (passphrase) → 3 (aggancio/sgancio) → 2 (scansione a caldo) → 4 (riconnessione) → 5 (chiave di
 gruppo) → 6 (5 GHz) → il resto.
 
-**Al 3 dicembre 2026 sera**: 1, 2 e 3 sono fatti, il 4 è scritto e aspetta una prova col router
-spento. Il prossimo è il 5, la chiave di gruppo.
+**Al 3 dicembre 2026 sera**: 1, 2 e 3 sono fatti e provati; del 4 è provata la metà che si può
+provare in casa (interruttore del Wi-Fi), e resta la prova col router spento. Il prossimo è il 5,
+la chiave di gruppo.
 
 Il motivo: con 1 e 3 il Wi-Fi smette di essere una dimostrazione e diventa una funzione del
 telefono, e l'immagine diventa condivisibile. La chiave di gruppo è la cosa più interessante da

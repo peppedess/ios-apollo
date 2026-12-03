@@ -1235,3 +1235,25 @@ sbagliata; adesso la radio distingue da sé — `EAUTH` se l'access point ha
 cominciato la stretta di mano e si è fermato (chiave sbagliata davvero),
 `ETIMEDOUT` se non ha mai risposto — e «Incorrect password» non compare più
 per una trama persa.
+
+**1356 — e iOS non si riconnette da solo.** k199 lo dice senza margini: la
+radio torna accesa, wifid chiede una scansione, riceve la lista con la rete
+dentro, e poi ne chiede un'altra ogni cinque secondi per sempre. Trentuno
+scansioni in una corsa, centocinquantasette risultati letti, nessuna richiesta
+di aggancio. La passphrase ce l'ha — toccando la rete si aggancia senza
+richiederla — quindi non è il portachiavi: è che la decisione non la prende,
+quasi certamente perché l'elenco delle reti note è tenuto per interfaccia e la
+nostra non la riconosce.
+
+Così la rete se la tiene il kernel, che è quel che fa qualunque supplicant su
+un apparecchio vero. Un filo di servizio in `apollo_sta.c` rimette a posto
+l'ultima rete che wifid ha agganciato: sei tentativi dopo che l'interruttore
+del Wi-Fi è stato spento e riacceso, dodici dopo una caduta del collegamento —
+due minuti, il tempo che ci mette un router a riavviarsi — e **mai** dopo che
+l'utente ha chiesto di andarsene, perché scegliere un'altra rete e dimenticare
+una rete da qui si vedono uguali. La rete da rimettere viene messa da parte in
+`sta_power(false)`, prima che la DISASSOCIATE che segue l'interruttore la porti
+via.
+
+**k200: il riaggancio automatico funziona.** Spegni il Wi-Fi, lo riaccendi, non
+tocchi niente, e la rete torna su.
