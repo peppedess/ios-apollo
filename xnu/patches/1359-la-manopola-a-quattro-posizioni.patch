@@ -1,0 +1,33 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index d6676c9..12dfcea 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3835,10 +3835,26 @@ wifi_install_key(const uint8_t *mac, const uint8_t *key, uint32_t klen, uint32_t
+ 	 * it for anything addressed to a group, ours included. ath11k leaves them zero, but ath11k also
+ 	 * runs a firmware a good deal newer than this one.
+ 	 */
++	/*
++	 * k203 says they matter and that they are dangerous. With them filled the DHCP answer came
++	 * back in seventeen milliseconds, where k201 with them at zero sent thirteen requests and got
++	 * nothing: the broadcast we send does depend on them. And two hundred and fifty milliseconds
++	 * after that answer the firmware crashed -- the first SYS_ERR since k172, and the same shape.
++	 *
++	 * One thing changed between the two runs besides the fields: the access point handed out the
++	 * group key at index 1 in k201 and index 2 in k203, because it alternates them. So the crash
++	 * may be the index rather than the flag, which is the kind of bound check that killed k156.
++	 * Hence a knob with four positions, so the combinations can be tried from the boot line:
++	 *
++	 *   0  both zero            (k201, k202: stable, nothing we send to a group gets through)
++	 *   1  valid, with the index (k203: broadcast works, firmware dies)
++	 *   2  valid, index zero
++	 *   3  the index without the flag
++	 */
+ 	uint32_t gkid = 1;
+ 	(void)PE_parse_boot_argn("sweetgkid", &gkid, sizeof(gkid));
+-	p[23] = (group && gkid) ? 1u : 0u;                              /* is_group_key_id_valid */
+-	p[24] = (group && gkid) ? idx : 0u;                             /* group_key_id */
++	p[23] = (group && (gkid == 1u || gkid == 2u)) ? 1u : 0u;        /* is_group_key_id_valid */
++	p[24] = (group && (gkid == 1u || gkid == 3u)) ? idx : 0u;       /* group_key_id */
+ 	w[27] = (0x011u << 16) | klen;
+ 	memcpy(&w[28], key, klen);
+ 	printf("SWEET WMI: installing the %s key %u, %u bytes, %02x %02x %02x %02x\n",
