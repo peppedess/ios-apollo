@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/redwood_apple80211.c b/bsd/dev/redwood_apple80211.c
+index 1a680ed..4fba97e 100644
+--- a/bsd/dev/redwood_apple80211.c
++++ b/bsd/dev/redwood_apple80211.c
+@@ -476,7 +476,7 @@ get(struct apple80211req *request)
+ 		} answer = { .version = 1, .radios = 1, .each = { state->bss.rssi }, .all = state->bss.rssi,
+ 			     .each_ext = { state->bss.rssi }, .all_ext = state->bss.rssi };
+ 
+-		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
++		error = give(request, &answer, sizeof(answer));
+ 		break;
+ 	}
+ 	case 103:                               /* all of it, as a scan's result */
+@@ -494,7 +494,21 @@ get(struct apple80211req *request)
+ 		if (as_open) {
+ 			answer.upper = 0;
+ 		}
+-		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
++		/*
++		 * Answered whether or not the radio is associated.
++		 *
++		 * k194 and k195 refused it while idle -- the request is about the current association
++		 * and there was none -- and wifid, having asked how this network is protected and been
++		 * told nothing, went on asking to join it with open-system authentication and no key.
++		 * It does that even after the user has forgotten the network and typed the passphrase
++		 * into the sheet: the passphrase never reaches us, because wifid decided before asking
++		 * for it that this was a network that needs none.
++		 *
++		 * Saying WPA2 before there is an association costs nothing. It is what every network
++		 * this radio can join uses, and it is one of the two places wifid looks -- the other
++		 * being the RSN element in the scan result, which it has had since 1350.
++		 */
++		error = give(request, &answer, sizeof(answer));
+ 		break;
+ 	}
+ 	default:
