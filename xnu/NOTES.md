@@ -1257,3 +1257,51 @@ via.
 
 **k200: il riaggancio automatico funziona.** Spegni il Wi-Fi, lo riaccendi, non
 tocchi niente, e la rete torna su.
+
+## k201–k202 — la chiave di gruppo, finalmente (1357)
+
+Il punto 5 del piano, rimasto fermo da k172, si è sciolto in due giri — e non
+perché abbiamo capito il firmware, ma perché il +384 aveva già riparato la
+causa senza che lo sapessimo.
+
+**k201**, la stessa identica immagine di k200 con `sweetgtk=1` e nessuna riga
+di codice cambiata: **nessun SYS_ERR**. Firmware vivo a 95, 118, 143, 178
+secondi, dove ogni corsa da k172 in poi moriva fra i sette e i quattordici
+secondi dopo l'installazione. Il materiale della chiave lo estraevamo dal
+messaggio tre letto all'offset sbagliato: consegnavamo spazzatura al firmware,
+e il firmware moriva di quella. Un decimo di secondo dopo l'installazione:
+
+	[90.197] buf 0: 10:13:31:a1:4f:bf -> 01:00:5e:00:00:fb type 0800
+	[90.197] IPv4 192.168.1.162 -> 224.0.0.251, UDP 5353 -> 5353
+	[90.197]   ... 5f 67 6f 6f 67 6c 65 63 61 73 74  (_googlecast._tcp.local)
+	[90.197] apollo wifi: en0 in, 425 bytes
+
+Il multicast della casa — Chromecast e Nest Hub che si annunciano in mDNS —
+fino a en0. Era quel che mancava da sempre.
+
+Al suo posto si rompe il DHCP: tredici richieste fuori, zero risposte, dove
+k199 prendeva l'indirizzo in un secondo. L'ipotesi: le richieste DHCP vanno
+tutte in broadcast, le trame di una stazione vanno cifrate con la chiave a
+coppia qualunque sia la destinazione, e se il firmware comincia a usare quella
+di gruppo per le nostre il router non le legge e le butta. Il broadcast in
+entrata funziona, quello in uscita no.
+
+**1357** fa dire a `sweetgtk` *quando*: 0 mai, 1 subito, qualunque altro numero
+sono i secondi da aspettare dopo l'aggancio. La chiave viene messa dal filo che
+comanda la radio, nel suo ciclo, non dal percorso dell'aggancio.
+
+**k202, con `sweetgtk=25`:**
+
+	net: so far 41551 frames sent (4636994 bytes), 74762 received (90230863 bytes);
+	     dropped: 0 out, 0 in
+
+Quarantunmila trame spedite, settantaquattromila ricevute, **novanta megabyte**,
+zero scartate, zero crash, dodici minuti in piedi — contro le 19.742 trame e
+17,7 MB di k192, che era il record. Safari naviga con la chiave di gruppo
+installata, e in mezzo al traffico si vede arrivare la richiesta DHCP di un
+altro apparecchio di casa (`from dc:4f:22:d3:a1:e3`), cioè il broadcast in
+entrata che passa davvero.
+
+Resta da provare il broadcast **in uscita** con la chiave installata: la prova
+è il «Renew Lease» delle Impostazioni, che manda un DHCP in broadcast mentre la
+chiave c'è. Finché non la facciamo, `sweetgtk` resta spenta per difetto.

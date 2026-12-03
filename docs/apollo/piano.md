@@ -51,12 +51,18 @@ riaggancio dopo l'interruttore del Wi-Fi funziona. Resta da provare col router s
 
 ### 1B. Buchi funzionali
 
-**5. La chiave di gruppo.** Spenta (`sweetgtk=0`) perché ammazza il firmware 7–14 secondi dopo
+**5. ~~La chiave di gruppo.~~ QUASI FATTA (1357, k201–k202).** Non ammazza più il firmware: la causa
+era il materiale della chiave letto dal messaggio tre all'offset sbagliato, riparato senza saperlo
+dal +384. Con `sweetgtk=25` (chiave messa venticinque secondi dopo l'aggancio, a DHCP finito) k202
+ha fatto novanta megabyte in dodici minuti, zero scartate, zero crash, col multicast di casa che
+arriva fino a en0. Resta da provare il broadcast in uscita (il «Renew Lease» delle Impostazioni);
+finché non è provato, resta spenta per difetto. Il testo qui sotto è la vecchia diagnosi.
+~~Spenta (`sweetgtk=0`) perché ammazza il firmware 7–14 secondi dopo
 l'installazione. Senza, non si riceve broadcast né multicast: niente mDNS/Bonjour, niente AirDrop,
 niente scoperta AirPlay, niente ARP in broadcast (oggi regge perché il router ci parla in unicast).
 Da guardare, in ordine: il contatore di replay del messaggio tre che passiamo a zero; i campi
 `is_group_key_id_valid` e `group_key_id` in fondo a `wmi_vdev_install_key_cmd`; l'indirizzo peer
-(oggi il BSSID, come fa ath11k); l'ordine rispetto all'autorizzazione del peer.
+(oggi il BSSID, come fa ath11k); l'ordine rispetto all'autorizzazione del peer.~~
 
 **6. La banda 5 GHz.** Il modo hardware DBS dà a questo vdev solo i 2,4 GHz. Sui 5 GHz la rete
 andrebbe parecchie volte più veloce. È un cambio di modo hardware più una riscansione.
@@ -87,7 +93,7 @@ va letta dai descrittori di ricezione o chiesta al firmware.
 1 (passphrase) → 3 (aggancio/sgancio) → 2 (scansione a caldo) → 4 (riconnessione) → 5 (chiave di
 gruppo) → 6 (5 GHz) → il resto.
 
-**Al 3 dicembre 2026 sera**: 1, 2 e 3 sono fatti e provati; del 4 è provata la metà che si può
+**Al 4 dicembre 2026, notte**: anche il 5 è praticamente fatto. **Al 3 dicembre 2026 sera**: 1, 2 e 3 sono fatti e provati; del 4 è provata la metà che si può
 provare in casa (interruttore del Wi-Fi), e resta la prova col router spento. Il prossimo è il 5,
 la chiave di gruppo.
 
