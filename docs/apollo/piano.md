@@ -16,13 +16,16 @@ vie in kernel, chiave a coppia installata, peer autorizzato, en0 su, DHCP di iOS
 
 Sono quattro cose, e la prima è la più seria.
 
-**1. La passphrase è compilata dentro il kernel.** `TISCALI-A14FBF` e la sua chiave stanno nel
+**1. ~~La passphrase è compilata dentro il kernel.~~ FATTO (1350–1353, k197).** `TISCALI-A14FBF` e la sua chiave stanno nel
 sorgente, quindi in ogni immagine che costruiamo. Due conseguenze: il telefono sa agganciare una
 rete sola, e **nessuna immagine può essere pubblicata o condivisa**. La riparazione è prendere SSID
 e passphrase dalla richiesta di aggancio che arriva da wifid — che li ha già, dal portachiavi di
 iOS, quando tocchi una rete e scrivi la password. Il percorso c'è: `sta_join` riceve
 `struct redwood_sta_join`; manca portare la passphrase fino a `pbkdf2_sha1` invece della costante.
-*Fatto quando*: agganci una rete mai vista scrivendo la password nelle Impostazioni.
+*Fatto quando*: agganci una rete mai vista scrivendo la password nelle Impostazioni. — **3 dicembre
+2026**: TISCALI agganciata con la password digitata nelle Impostazioni, chiave consegnata da wifid
+come PMK già derivato, DHCP completo. Il pezzo mancante era `capability` nel risultato di
+scansione: senza il bit Privacy, iOS considerava aperta ogni rete e non chiedeva mai la password.
 
 **2. La scansione a caldo.** `sta_scan` non fa niente e `sta_heard` serve i risultati della
 scansione fatta all'avvio. Serve una scansione vera su richiesta, sul canale di casa, **senza

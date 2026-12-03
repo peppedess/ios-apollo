@@ -1114,3 +1114,59 @@ tgcom24.mediaset.it caricati in Safari con le immagini.
   difetto vero.
 - **Qualche duplicato in ricezione sopravvive**: la guardia li rifiuta, ma
   arrivano ancora. Vale la pena capire da dove.
+
+## k193–k197 — la passphrase viene da wifid
+
+La rete e la sua passphrase erano compilate dentro il kernel: il telefono
+sapeva agganciare una rete sola, e la passphrase stava in ogni immagine che
+costruivamo, il che bastava da solo a renderle tutte impubblicabili.
+
+**1350** ha spostato l'aggancio dopo l'avvio. `sweetjoin=2`, ora il difetto:
+all'avvio si scansiona e basta, en0 va a iOS subito dopo la scansione senza
+nessuna associazione, e il thread del Wi-Fi — l'unico che possa parlare al
+firmware — resta a servire le richieste. Quando wifid chiede una rete per nome,
+`sta_join` gliela passa con la chiave dell'utente e il thread fa associazione,
+stretta di mano e chiavi come sempre. `sweetjoin=1` è il percorso di prima,
+intatto. La credenziale wifid l'ha sempre consegnata: `redwood_apple80211.c`
+la tirava già fuori dalla richiesta di associazione, come passphrase digitata
+(cifrario 10) o come chiave fatta (cifrario 6).
+
+Poi tre giri per capire perché la password non arrivava mai.
+
+**k193**: wifid chiede di agganciare con **una chiave di zero byte e
+autenticazione a sistema aperto**, benché gli avessimo consegnato i 22 byte di
+RSN della rete in ogni risultato di scansione.
+
+**1351**: rispondere `EAUTH`, che redwood_apple80211.c traduce nel risultato 21
+di Apple80211, «invalid PMK». Funziona: iOS mostra «Incorrect password for
+TISCALI-A14FBF» e poi il campo della password. Ma al Join la scheda si riapre
+con la password ancora dentro, e nel log **non arriva nessuna seconda
+associazione**: solo disconnessioni. La passphrase digitata non esce da wifid.
+
+**1352**: `AUTH_TYPE` risposta anche da fermi (prima `ENXIO` finché non
+associati). Non basta.
+
+**1353 — la risposta.** Nella struttura del risultato di scansione c'è
+`capability`, i due byte del beacon in cui il **bit Privacy** dice se la rete è
+protetta. Non è mai stato riempito: zero dalla `memset` in cima, e zero vuol
+dire rete aperta. Consegnavamo l'elemento RSN e due byte più avanti, nella
+stessa struttura, dicevamo il contrario — e wifid credeva al campo. La scheda
+della password lo diceva ad alta voce tutto il tempo, e per tre giri l'abbiamo
+letta senza vederla: *«Open networks provide no security and expose all network
+traffic.»* Ora `capability` vale ESS più Privacy quando c'è l'RSN.
+
+	[126.055] wifid sets ASSOCIATE (authentication 0x1/0x8, a key of 32 bytes of kind 6)
+	[126.055] apollo wifi: wifid asks to join "TISCALI-A14FBF" with a key
+	[126.230] SWEET WPA: pairwise master key from wifid: 4c ff c5 c1 ...
+	[130.493] SWEET WPA: FOUR-WAY HANDSHAKE ANSWERED
+	[136.151] SWEET WIFI: "TISCALI-A14FBF": joined
+	[138.913] SWEET NET: configd en0 add address 192.168.1.253
+	[138.937] SWEET NET: configd route add 0.0.0.0 gw 192.168.1.1
+
+`0x1/0x8` è WPA2 dove prima c'era `0x1/0`, e «32 byte di tipo 6» è la chiave
+già derivata: iOS fa il PBKDF2 dalla password digitata e ci consegna il PMK,
+così il kernel non vede mai la passphrase. E nelle Impostazioni ogni rete ha
+finalmente il lucchetto.
+
+Da qui il punto 1 del piano è chiuso: **nessun segreto nel sorgente, e il
+telefono aggancia qualunque rete** di cui l'utente sappia la password.
