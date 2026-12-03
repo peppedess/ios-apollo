@@ -1,0 +1,52 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 8bdb79d..25f1636 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -470,6 +470,8 @@ smmu_wlan_identity(void)
+ static LCK_GRP_DECLARE(win_lck_grp, "apollo-pcie-window");
+ static LCK_SPIN_DECLARE(win_lock, &win_lck_grp);
+ 
++static void dp_census(const char *when);
++
+ static uint32_t
+ win_rd(uint32_t off)
+ {
+@@ -703,6 +705,30 @@ er0_poll(void)
+ 		}
+ 		if (type == 0x20 && (d0 >> 24) == 0xffu) {
+ 			printf("SWEET MHI: *** SYS_ERR: the QCA6390 firmware crashed ***\n");
++			/*
++			 * And what the firmware says about it, which so far we have never asked.
++			 *
++			 * The crash is reproducible now -- a second and a half after the DHCP lease, on the
++			 * first real burst of traffic -- and six guesses at the cause have each been wrong:
++			 * the group key was one real cause (1344) but it is switched off and this still
++			 * happens; the link descriptor pool is not it (k190 with eight thousand died exactly
++			 * as k189 with one thousand); the frame size is not it (k188 sent twenty-one frames
++			 * over a thousand bytes, up to 1492, and lived); the ring does not overrun, and the
++			 * tail is still following the head at the last frame before it stops.
++			 *
++			 * The BHI error registers are the firmware's own report, and the same four that the
++			 * early wait loop reads when it sees SYS_ERR there. Reading them costs four register
++			 * reads once.
++			 */
++			uint32_t bhi = rd(g_bar, 0x28);
++			if (bhi < 0x1000u) {
++				printf("SWEET MHI: SYS_ERR: BHI status %#x err %#x dbg %x %x %x, "
++				    "q6 cookie %#x warm %#x cause %#x\n",
++				    rd(g_bar, bhi + 0x2c), rd(g_bar, bhi + 0x30), rd(g_bar, bhi + 0x34),
++				    rd(g_bar, bhi + 0x38), rd(g_bar, bhi + 0x3c), win_rd(0x01f80500),
++				    win_rd(0x1f80504), win_rd(0x01f8060c));
++			}
++			dp_census("at the crash");
+ 			g_sysfail = 1;
+ 		}
+ 		g_er0_rp = g_er0_rp + 16 >= ER0_RING + 32 * 16 ? ER0_RING : g_er0_rp + 16;
+@@ -2177,7 +2203,6 @@ wifi_pmk(const char *ssid)
+ 	printf("SWEET WPA: pairwise master key for \"%s\": %02x %02x %02x %02x %02x %02x %02x %02x (%llu ticks)\n",
+ 	    ssid, g_pmk[0], g_pmk[1], g_pmk[2], g_pmk[3], g_pmk[4], g_pmk[5], g_pmk[6], g_pmk[7], t1 - t0);
+ }
+-static void dp_census(const char *when);
+ static void dp_rx_thread(void *arg, wait_result_t wr);
+ static uint32_t g_rx_frames;            /* how many have been taken out of the rings */
+ /* where the 802.11 frame begins in a receive buffer: the end of the descriptor (sweetrxoff) */
