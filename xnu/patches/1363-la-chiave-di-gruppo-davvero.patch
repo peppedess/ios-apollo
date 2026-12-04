@@ -1,0 +1,48 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 93e55ff..3ed99c2 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3560,29 +3560,23 @@ wifi_install_gtk(void)
+ 			}
+ 			printf("SWEET WPA: the group key is %u bytes, index %u\n", klen, idx);
+ 			/*
+-			 * And not installed, for now.
++			 * And installed.
+ 			 *
+-			 * The group key is what kills the firmware. No run before k172 ever saw a SYS_ERR;
+-			 * every run from k172 on -- the first that installed one -- crashes between seven
+-			 * and fourteen seconds after the handshake, eight times out of ten, and what is
+-			 * left afterwards is a transmit ring whose tail never moves again because there is
+-			 * nothing on the other end of it. It is not the traffic: k181 crashed at
+-			 * sixty-four seconds with en0 not having sent a single frame until a hundred and
+-			 * two.
++			 * For twenty runs it was not: the group key killed the firmware between seven and
++			 * fourteen seconds after the handshake, every time from k172 on. The cause was
++			 * never the key itself -- it was that we read message three at the wrong offset
++			 * and handed the firmware sixteen bytes of rubbish. Once the frame was read at
++			 * +384 the install became harmless, which k201 showed and k206 confirmed: DHCP in
++			 * a second, the multicast of the house up to en0, 11,6 MB, no SYS_ERR.
+ 			 *
+-			 * What the key costs us is receiving broadcast and multicast, and the DHCP answer
+-			 * this is all for comes back in unicast, under the pairwise key. So it stays out
+-			 * until the install is understood -- the replay counter from message three, which
+-			 * we pass as zero, and the two group fields at the end of the structure are the
+-			 * places to look. sweetgtk=1 puts it back.
++			 * The decision of whether and when now belongs to wifi_join, which reads sweetgtk
++			 * for itself; this is only the arm that carries it out. sweetgtk=0 still leaves
++			 * the key out, and that is worth remembering rather than trying: k207, the one run
++			 * since k200 to go without it, associated and then heard nothing at all -- not one
++			 * frame to en0 in a hundred and fifty seconds. Whatever has changed in the receive
++			 * path since k192, the group key is now what makes it work.
+ 			 */
+-			uint32_t gtk = 0;
+-			(void)PE_parse_boot_argn("sweetgtk", &gtk, sizeof(gtk));
+-			if (gtk) {
+-				wifi_install_key(g_bss, kd + at + 8, klen, idx, 1);
+-			} else {
+-				printf("SWEET WPA: the group key is left out (sweetgtk=1 to install it)\n");
+-			}
++			wifi_install_key(g_bss, kd + at + 8, klen, idx, 1);
+ 			return;
+ 		}
+ 		at += 2u + len;
