@@ -1,0 +1,23 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 4f4b107..93e55ff 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4410,7 +4410,17 @@ wifi_join(const char *want, const uint8_t *pmk)
+ 		 * of the two it is, and if the rest keeps working we have the arrangement as well as
+ 		 * the answer.
+ 		 */
+-		uint32_t gtkwhen = 0;
++		/*
++		 * Accesa per difetto da k206, la corsa che ha chiuso la questione: chiave di gruppo
++		 * installata all'aggancio, DHCP completo in un secondo, il multicast della casa che
++		 * arriva fino a en0, 11,6 MB ricevuti, zero trame scartate, nessun SYS_ERR.
++		 *
++		 * Il fallimento di k201 -- che per tre corse ci ha fatto credere che il broadcast in
++		 * uscita non arrivasse all'access point -- era un caso singolo: k206 ha le stesse
++		 * identiche impostazioni e nel suo log si vede la nostra richiesta DHCP tornare
++		 * indietro riflessa dall'access point, cioe' il broadcast in uscita che arriva.
++		 */
++		uint32_t gtkwhen = 1;
+ 		(void)PE_parse_boot_argn("sweetgtk", &gtkwhen, sizeof(gtkwhen));
+ 		if (gtkwhen == 1u) {
+ 			wifi_install_gtk();

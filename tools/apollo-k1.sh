@@ -23,7 +23,9 @@ args="$args flamecpufreq=0 sweetbattery=0 sweettherm=0"
 # Extra KEY=VALUE args replace the defaults above (the kernel takes the first occurrence of a key)
 for a in "$@"; do
 	k=${a%%=*}
-	args=$(printf '%s\n' $args | grep -v -x -e "$k" -e "$k=.*" | tr '\n' ' ')
+	# || true: quando gli argomenti passati coprono tutti i predefiniti la lista resta vuota,
+	# grep esce con 1 e set -e ucciderebbe lo script a meta'
+	args=$(printf '%s\n' $args | grep -v -x -e "$k" -e "$k=.*" | tr '\n' ' ' || true)
 done
 args="$args $*"
 # later arguments win: drop earlier copies of any key given again
