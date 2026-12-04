@@ -1,0 +1,32 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index 3ed99c2..9d99d44 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -4418,6 +4418,27 @@ wifi_join(const char *want, const uint8_t *pmk)
+ 		(void)PE_parse_boot_argn("sweetgtk", &gtkwhen, sizeof(gtkwhen));
+ 		if (gtkwhen == 1u) {
+ 			wifi_install_gtk();
++			/*
++			 * And the pairwise key again, because the group key seems to tread on it.
++			 *
++			 * The access point alternates the group key between index 1 and index 2, and the
++			 * runs line up with nothing else: index 1 in k201 and k208, and after the install
++			 * not one unicast frame ever arrives again -- broadcast and multicast keep coming,
++			 * so the radio is listening, but the DHCP answer, which is unicast, never lands.
++			 * Index 2 in k203, k204 and k206, and everything works; k206 took eleven thousand
++			 * unicast frames in the same place where k208 took none.
++			 *
++			 * Both keys are installed against the same peer, the access point's own address,
++			 * and the only thing that separates them is the index and the group flag. If the
++			 * firmware files the group key at index 1 over the slot the pairwise key uses,
++			 * putting the pairwise key back afterwards costs one command and repairs it.
++			 */
++			uint32_t again = 1;
++			(void)PE_parse_boot_argn("sweetptkagain", &again, sizeof(again));
++			if (again) {
++				printf("SWEET WMI: the pairwise key again, after the group one\n");
++				wifi_install_key(g_bss, g_ptk + 32, 16, 0, 0);
++			}
+ 		} else if (gtkwhen >= 2u) {
+ 			g_gtk_at = g_ticks + gtkwhen * 5u;      /* the loop turns five times a second */
+ 			printf("SWEET WPA: the group key goes in in %u seconds\n", gtkwhen);
