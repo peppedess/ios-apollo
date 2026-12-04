@@ -1,0 +1,36 @@
+diff --git a/bsd/dev/apollo_pcie.c b/bsd/dev/apollo_pcie.c
+index b8aaa1d..533745d 100644
+--- a/bsd/dev/apollo_pcie.c
++++ b/bsd/dev/apollo_pcie.c
+@@ -3691,6 +3691,22 @@ apollo_wifi_tx_ether(const uint8_t *eth, uint32_t length)
+ 	if (length < 14u || length > DP_TX_BUFSZ - 18u || !g_hs_done) {
+ 		return -1;
+ 	}
++	/*
++	 * Nothing to a group, if we are asking whether that is what kills the firmware.
++	 *
++	 * With is_group_key_id_valid set, k203 and k204 both died about four tenths of a second after
++	 * the DHCP answer, and both carry a line that no run before them had: our own broadcast
++	 * request arriving back at us, reflected by the access point, which is what an access point
++	 * does with a station's group-addressed frames. Two candidates, then -- sending one, or
++	 * receiving the echo -- and this separates them. With the flag on and this on, the station
++	 * sends nothing to a group: no DHCP, no ARP, no mDNS. If the firmware lives, it is the
++	 * sending; if it dies on the multicast that still arrives from the house, it is not.
++	 */
++	uint32_t nobc = 1;                                              /* k205: and nothing to a group */
++	(void)PE_parse_boot_argn("sweetnobc", &nobc, sizeof(nobc));
++	if (nobc && (eth[0] & 1u)) {
++		return 0;                                               /* swallowed, and reported sent */
++	}
+ 	static uint8_t f[DP_TX_BUFSZ];
+ 	memset(f, 0, 24);
+ 	f[0] = 0x08;                                                    /* data */
+@@ -3859,7 +3875,7 @@ wifi_install_key(const uint8_t *mac, const uint8_t *key, uint32_t klen, uint32_t
+ 	 * the flag our broadcast really does reach the air, and something about what comes back, or
+ 	 * about sending it, takes the firmware down. Nought is where it stays until that is understood.
+ 	 */
+-	uint32_t gkid = 0;                                              /* the one that does not crash */
++	uint32_t gkid = 2;                                              /* k205: the flag on, index zero */
+ 	(void)PE_parse_boot_argn("sweetgkid", &gkid, sizeof(gkid));
+ 	p[23] = (group && (gkid == 1u || gkid == 2u)) ? 1u : 0u;        /* is_group_key_id_valid */
+ 	p[24] = (group && (gkid == 1u || gkid == 3u)) ? idx : 0u;       /* group_key_id */
