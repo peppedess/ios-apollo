@@ -51,15 +51,17 @@ riaggancio dopo l'interruttore del Wi-Fi funziona. Resta da provare col router s
 
 ### 1B. Buchi funzionali
 
-**5. ~~La chiave di gruppo.~~ QUASI FATTA (1357, k201–k202).** Non ammazza più il firmware: la causa
+**5. ~~La chiave di gruppo.~~ FATTA (1357–1364, k201–k209).** Non ammazza più il firmware: la causa
 era il materiale della chiave letto dal messaggio tre all'offset sbagliato, riparato senza saperlo
 dal +384. Con `sweetgtk=25` (chiave messa venticinque secondi dopo l'aggancio, a DHCP finito) k202
 ha fatto novanta megabyte in dodici minuti, zero scartate, zero crash, col multicast di casa che
-arriva fino a en0. Il broadcast in uscita invece non arriva all'access point, e dipende dai due campi in fondo al
-comando di installazione: con `is_group_key_id_valid` acceso il DHCP risponde in diciassette
-millisecondi ma il firmware crolla quattro decimi di secondo dopo (k203, k204). Quindi: campi a
-zero e chiave installata a DHCP finito è la configurazione che regge; resta spenta per difetto
-finché non si capisce cosa uccide il firmware col flag acceso. Il testo qui sotto è la vecchia diagnosi.
+arriva fino a en0. Accesa per difetto da 1364. Il vero ostacolo era l'indice: l'access point alterna la chiave di
+gruppo fra 1 e 2, e con l'indice 1 il firmware la archiviava sopra la casella della chiave a
+coppia — broadcast e multicast arrivavano, l'unicast no, e la risposta DHCP è unicast. Si rimette
+la chiave a coppia subito dopo quella di gruppo e il problema sparisce (k209: indice 1, DHCP in
+sessanta millisecondi, 23.409 trame unicast, 9,5 MB, zero scartate). I due campi in fondo al
+comando restano a zero: con `is_group_key_id_valid` acceso il firmware muore appena si trasmette
+verso un gruppo (k203, k204, k205). Il testo qui sotto è la vecchia diagnosi.
 ~~Spenta (`sweetgtk=0`) perché ammazza il firmware 7–14 secondi dopo
 l'installazione. Senza, non si riceve broadcast né multicast: niente mDNS/Bonjour, niente AirDrop,
 niente scoperta AirPlay, niente ARP in broadcast (oggi regge perché il router ci parla in unicast).
@@ -96,7 +98,10 @@ va letta dai descrittori di ricezione o chiesta al firmware.
 1 (passphrase) → 3 (aggancio/sgancio) → 2 (scansione a caldo) → 4 (riconnessione) → 5 (chiave di
 gruppo) → 6 (5 GHz) → il resto.
 
-**Al 4 dicembre 2026, notte**: anche il 5 è praticamente fatto. **Al 3 dicembre 2026 sera**: 1, 2 e 3 sono fatti e provati; del 4 è provata la metà che si può
+**Al 4 dicembre 2026, sera**: 1, 2, 3 e 5 sono fatti e provati; del 4 manca la prova col router
+spento. Il prossimo è il 6, i 5 GHz — oppure il 9, una corsa lunga, che a questo punto e' la cosa
+che dice di piu'. Da capire, fuori lista: perche' senza chiave di gruppo la ricezione adesso non
+funziona piu' (k207), quando a k192 funzionava. **Al 3 dicembre 2026 sera**: 1, 2 e 3 sono fatti e provati; del 4 è provata la metà che si può
 provare in casa (interruttore del Wi-Fi), e resta la prova col router spento. Il prossimo è il 5,
 la chiave di gruppo.
 

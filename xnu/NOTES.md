@@ -1345,3 +1345,73 @@ uscita, e il DHCP va fatto prima di installare la chiave (`sweetgtk=25`).
 capire quale delle due cose lo uccide: provare a non trasmettere nulla in
 broadcast col flag acceso, e guardare il contatore di replay del messaggio tre,
 che continuiamo a passare a zero.
+
+### k203–k209 — l'indice della chiave di gruppo, e la casella calpestata
+
+Dopo k202 restava una cosa sola da capire, e ci sono volute sette corse perché
+la domanda era mal posta. La storia, nell'ordine in cui si è chiarita.
+
+**k203–k204.** `is_group_key_id_valid` e `group_key_id`, i due campi in fondo a
+`wmi_vdev_install_key_cmd`, zero da sempre. Riempirli fa arrivare la risposta
+DHCP in diciassette millisecondi — e ammazza il firmware duecentocinquanta
+millisecondi dopo. k204 dice che è il flag e non l'indice: con l'indice a zero
+il comportamento è identico. In tutte e due le corse compare una riga mai vista
+prima, la nostra richiesta in broadcast che torna indietro riflessa
+dall'access point.
+
+**k205.** Col flag acceso e il driver che ingoia tutto ciò che è indirizzato a
+un gruppo, il firmware **vive**. Quindi è trasmettere verso un gruppo, col flag
+acceso, che lo uccide. Il flag resta fuori.
+
+**k206.** Le stesse identiche impostazioni di k201 — flag spento, chiave
+all'aggancio — e tutto funziona: DHCP completo, 11,6 MB, zero scartate. Quindi
+k201 era un caso. Conclusione affrettata: «la chiave di gruppo va bene così».
+
+**k207.** 1362 accende la chiave per difetto, ma di interruttori ce n'erano due
+e il secondo, dentro `wifi_install_gtk`, era rimasto a zero da k172. La corsa
+va senza chiave — e **non riceve niente**: zero trame a en0 in centocinquanta
+secondi, con la trasmissione che funziona. (k192 navigava senza chiave, quindi
+fra k200 e oggi qualcosa nel percorso di ricezione è cambiato. Annotato, non
+spiegato.)
+
+**k208.** Chiave installata davvero, e di nuovo niente DHCP. Qui il log ha dato
+la risposta, contando i destinatari delle trame ricevute dopo l'aggancio:
+
+	k208:    12  ff:ff:ff:ff:ff:ff      k206:  11343  34:1c:f0:ce:0f:da
+	         10  01:00:5e:00:00:fb               345  ff:ff:ff:ff:ff:ff
+	          2  34:1c:f0:ce:0f:da (le due EAPOL, prima della chiave)
+
+Broadcast e multicast arrivano, l'unicast no — e la risposta DHCP è unicast.
+A quel punto l'indice della chiave di gruppo allinea tutte le corse senza
+eccezioni: **1 in k201, k205 e k208, unicast morto; 2 in k203, k204 e k206,
+tutto a posto.** L'access point li alterna a ogni associazione, e noi
+credevamo di guardare la fortuna.
+
+**1364, k209.** Le due chiavi vengono installate contro lo stesso peer —
+l'indirizzo dell'access point — e a distinguerle restano l'indice e il flag di
+gruppo. Se il firmware archivia la chiave di gruppo dell'indice 1 sopra la
+casella che usa quella a coppia, rimetterla dopo costa un comando:
+
+	[61.012] the group key is 16 bytes, index 1
+	[61.012] installing the group key 1
+	[61.341] the pairwise key again, after the group one
+	[66.409] net: DHCP in reply ACK, yiaddr 192.168.1.253
+
+Indice 1, la risposta DHCP sessanta millisecondi dopo l'aggancio, 23.409 trame
+unicast e 9,5 MB nella corsa lunga, zero scartate, nessun SYS_ERR. **Il punto 5
+è chiuso**: chiave di gruppo installata all'aggancio, sempre, qualunque indice
+scelga il router.
+
+### Nota di servizio: gli attrezzi rifatti
+
+Il contenitore in cui lavoro è stato sostituito e si è portato via l'albero dei
+sorgenti, gli attrezzi per impacchettare le immagini, i firmware del telefono e
+il DTB. Ricostruito tutto: l'albero applicando le 521 patch del repo una per
+una (`apollo_pcie.c` combacia con l'ultimo stato noto), i firmware di GPU e
+Wi-Fi dal PC, il **firmware del touch e il DTB tirati fuori da dentro
+apollo-k206.img**, dove stavano già impacchettati. `tools/mkbootimg-mini.py`
+rifà l'intestazione Android v2 perché il download di AOSP non passa dal proxy,
+e `tools/apollo-k1.sh` non muore più a metà quando gli argomenti passati
+coprono tutti i predefiniti. Verifica: l'immagine ricostruita è identica a
+k206 byte per byte, salvo i venti byte dell'identificativo SHA1 e la firma AVB,
+che il bootloader sbloccato non guarda.
